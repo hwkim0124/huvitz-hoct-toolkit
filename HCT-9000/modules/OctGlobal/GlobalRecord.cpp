@@ -24,6 +24,11 @@ struct GlobalRecord::GlobalRecordImpl
 	float corneaCenterX[2];
 	float corneaCenterY[2];
 
+	float workingDotCenterX[2] = { 0.0f };
+	float workingDotCenterY[2] = { 0.0f };
+	int workingDotPixelSizes[2] = { 0 };
+	bool workingDotValids[2] = { false };
+
 	float octImageSignalLevel;
 	float octImageBackgroundLevel;
 	float octImageNoiseLevel;
@@ -264,6 +269,43 @@ bool OctGlobal::GlobalRecord::checkIfRetinaTrackEyelidCovered(bool isset, bool f
 		d_ptr->retinaEyelidCovered = flag;
 	}
 	return moved;
+}
+
+
+void OctGlobal::GlobalRecord::writeWorkingDotCenters(float xpos1, float ypos1, int size1, bool valid1, float xpos2, float ypos2, int size2, bool valid2)
+{
+	unique_lock<mutex> lock(getImpl().mutexAccess);
+	getImpl().workingDotCenterX[0] = (valid1 != true ? 0.0f : xpos1);
+	getImpl().workingDotCenterY[0] = (valid1 != true ? 0.0f : ypos1);
+	getImpl().workingDotPixelSizes[0] = size1;
+	getImpl().workingDotValids[0] = valid1;
+	getImpl().workingDotCenterX[1] = (valid2 != true ? 0.0f : xpos2);
+	getImpl().workingDotCenterY[1] = (valid2 != true ? 0.0f : ypos2);
+	getImpl().workingDotPixelSizes[1] = size2;
+	getImpl().workingDotValids[1] = valid2;
+	return;
+}
+
+
+void OctGlobal::GlobalRecord::readWorkingDotCenters(float & xpos1, float & ypos1, int & size1, bool & valid1, float & xpos2, float & ypos2, int & size2, bool & valid2)
+{
+	unique_lock<mutex> lock(getImpl().mutexAccess);
+	xpos1 = getImpl().workingDotCenterX[0];
+	ypos1 = getImpl().workingDotCenterY[0];
+	size1 = getImpl().workingDotPixelSizes[0];
+	valid1 = getImpl().workingDotValids[0];
+	xpos2 = getImpl().workingDotCenterX[1];
+	ypos2 = getImpl().workingDotCenterY[1];
+	size2 = getImpl().workingDotPixelSizes[1];
+	valid2 = getImpl().workingDotValids[1];
+	return;
+}
+
+
+bool OctGlobal::GlobalRecord::checkIfWorkingDotsValid(void)
+{
+	unique_lock<mutex> lock(getImpl().mutexAccess);
+	return (getImpl().workingDotValids[0] && getImpl().workingDotValids[1]);
 }
 
 

@@ -67,6 +67,8 @@ namespace RetFocus
 
 		bool createSampleImage(void);
 		bool locateWorkingDots(void);
+		bool locateWorkingDots2(void);
+		bool matchWorkingDot(int index, int rangeX1, int rangeX2);
 
 		bool transformFeatureImage(void);
 		bool locateOpticDiscFeature(void);

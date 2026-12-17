@@ -46,6 +46,10 @@ namespace OctGlobal
 		static bool checkIfRetinaTrackTargetNotFound(bool isset = false, bool flag = false);
 		static bool checkIfRetinaTrackEyelidCovered(bool isset = false, bool flag = false);
 
+		static void writeWorkingDotCenters(float xpos1, float ypos1, int size1, bool valid1, float xpos2, float ypos2, int size2, bool valid2);
+		static void readWorkingDotCenters(float& xpos1, float& ypos1, int& size1, bool& valid1, float& xpos2, float& ypos2, int& size2, bool& valid2);
+		static bool checkIfWorkingDotsValid(void);
+
 	private:
 		struct GlobalRecordImpl;
 		static std::unique_ptr<GlobalRecordImpl> d_ptr;

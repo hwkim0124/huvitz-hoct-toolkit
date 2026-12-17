@@ -132,6 +132,18 @@ void OctSystem::RetinaAlign::processRetinaFocus(unsigned char * data, unsigned i
 			}
 			GlobalRecord::writeSplitFocusSize(max(lowSize, uppSize), max(lowPeak, uppPeak));
 		}
+
+		{
+			float xpos1 = 0.0f, ypos1 = 0.0f;
+			float xpos2 = 0.0f, ypos2 = 0.0f;
+			int size1, size2, mean;
+
+			// The position is left untouched when the dot on that side is not valid.
+			RetinaFrame& frame = getRetinaFocus().getRetinaFrame();
+			bool valid1 = frame.getWorkingDot(0, xpos1, ypos1, size1, mean);
+			bool valid2 = frame.getWorkingDot(1, xpos2, ypos2, size2, mean);
+			GlobalRecord::writeWorkingDotCenters(xpos1, ypos1, size1, valid1, xpos2, ypos2, size2, valid2);
+		}
 	}
 	return;
 }

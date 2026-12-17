@@ -351,9 +351,9 @@ bool RetFocus::RetinaFrame::performAnalysis(void)
 	}
 
 	createSampleImage();
+	locateWorkingDots2();
 
 	if (detectSplit) {
-		locateWorkingDots();
 		makeUpperConvolutions();
 		makeLowerConvolutions();
 
@@ -437,6 +437,101 @@ bool RetFocus::RetinaFrame::locateWorkingDots(void)
 		d_ptr->wDotValids[1] = true;
 	}
 
+	return true;
+}
+
+
+bool RetFocus::RetinaFrame::locateWorkingDots2(void)
+{
+	if (getSample().isEmpty()) {
+		return false;
+	}
+
+	matchWorkingDot(0, WORKING_DOT_LEFT_X1, WORKING_DOT_LEFT_X2);
+	matchWorkingDot(1, WORKING_DOT_RIGHT_X1, WORKING_DOT_RIGHT_X2);
+	return true;
+}
+
+
+bool RetFocus::RetinaFrame::matchWorkingDot(int index, int rangeX1, int rangeX2)
+{
+	Mat sample = getSample().getCvMat();
+
+	// The sample shares its pixel buffer with the source image, so it is read only here.
+	int x1 = max(rangeX1, 0);
+	int x2 = min(rangeX2, sample.cols);
+	int y1 = max(WORKING_DOT_REGION_Y1, 0);
+	int y2 = min(WORKING_DOT_REGION_Y2, sample.rows);
+
+	if ((x2 - x1) < WORKING_DOT_WINDOW_SIZE || (y2 - y1) < WORKING_DOT_WINDOW_SIZE) {
+		d_ptr->wDotValids[index] = false;
+		return false;
+	}
+
+	// Match the window holding the most dot pixels, by convolution with a uniform kernel.
+	Mat mask;
+	Mat roi = sample(Rect(x1, y1, x2 - x1, y2 - y1));
+	threshold(roi, mask, WORKING_DOT_THRESHOLD, 1.0, THRESH_BINARY);
+	mask.convertTo(mask, CV_32F);
+
+	Mat score;
+	Mat kernel = Mat::ones(WORKING_DOT_WINDOW_SIZE, WORKING_DOT_WINDOW_SIZE, CV_32F);
+	filter2D(mask, score, -1, kernel, Point(-1, -1), 0, BORDER_CONSTANT);
+
+	double maxVal;
+	Point maxLoc;
+	minMaxLoc(score, nullptr, &maxVal, nullptr, &maxLoc);
+	/*
+	if (DEBUG_OUT) {
+		LogD() << "Working dot " << index << ", matched: " << (maxLoc.x + x1) << ", " << (maxLoc.y + y1)
+			<< ", pixels: " << (int)maxVal;
+	}
+	*/
+
+	if ((int)maxVal < WORKING_DOT_PIXELS_MIN) {
+		d_ptr->wDotValids[index] = false;
+		return false;
+	}
+
+	// The kernel is centered by the anchor, so the peak is the center of the matched window.
+	int cenX = maxLoc.x + x1;
+	int cenY = maxLoc.y + y1;
+	int winX1 = max(cenX - WORKING_DOT_WINDOW_SIZE / 2, x1);
+	int winX2 = min(cenX + WORKING_DOT_WINDOW_SIZE / 2, x2 - 1);
+	int winY1 = max(cenY - WORKING_DOT_WINDOW_SIZE / 2, y1);
+	int winY2 = min(cenY + WORKING_DOT_WINDOW_SIZE / 2, y2 - 1);
+
+	int xsum = 0, ysum = 0, wsum = 0, wght = 0, gsum = 0, gcnt = 0;
+	for (int r = winY1; r <= winY2; r++) {
+		const uchar* ptr = sample.ptr(r);
+		for (int c = winX1; c <= winX2; c++) {
+			if (ptr[c] > WORKING_DOT_THRESHOLD) {
+				wght = ptr[c] - WORKING_DOT_THRESHOLD + 1;
+				xsum += (c * wght);
+				ysum += (r * wght);
+				wsum += wght;
+				gsum += ptr[c];
+				gcnt += 1;
+			}
+		}
+	}
+
+	if (gcnt < WORKING_DOT_PIXELS_MIN || wsum <= 0) {
+		d_ptr->wDotValids[index] = false;
+		return false;
+	}
+
+	d_ptr->wDotXs[index] = (float)xsum / (float)wsum;
+	d_ptr->wDotYs[index] = (float)ysum / (float)wsum;
+	d_ptr->wDotSizes[index] = gcnt;
+	d_ptr->wDotMeans[index] = gsum / gcnt;
+	d_ptr->wDotValids[index] = true;
+	/*
+	if (DEBUG_OUT) {
+		LogD() << "Working dot " << index << ", pos.: " << d_ptr->wDotXs[index] << ", " << d_ptr->wDotYs[index]
+			<< ", size: " << gcnt << ", mean: " << d_ptr->wDotMeans[index];
+	}
+	*/
 	return true;
 }
 

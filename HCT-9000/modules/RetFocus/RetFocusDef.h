@@ -44,6 +44,20 @@ namespace RetFocus
 	constexpr float SPLIT_CENTER_OFFSET_DIFF_MAX = 25.0f;
 
 
+	// Working Dot Detection
+	/////////////////////////////////////////////////////////////////////////////////////////
+	constexpr int WORKING_DOT_REGION_Y1 = 160;
+	constexpr int WORKING_DOT_REGION_Y2 = 320;
+	constexpr int WORKING_DOT_LEFT_X1 = 20;
+	constexpr int WORKING_DOT_LEFT_X2 = 200;
+	constexpr int WORKING_DOT_RIGHT_X1 = 440;
+	constexpr int WORKING_DOT_RIGHT_X2 = 620;
+
+	constexpr int WORKING_DOT_WINDOW_SIZE = 64; // 32;
+	constexpr int WORKING_DOT_THRESHOLD = 180;
+	constexpr int WORKING_DOT_PIXELS_MIN = 12;
+
+
 	// Auto Split Focus
 	/////////////////////////////////////////////////////////////////////////////////////////
 	constexpr int AUTO_SPLIT_FOCUS_EMPTY_ERROR_MAX = 3; // 5; // 3;
