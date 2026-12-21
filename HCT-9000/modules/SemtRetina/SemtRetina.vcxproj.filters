@@ -27,6 +27,9 @@
     <ClCompile Include="RetinaSegmentModel.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="SegmBufferPool.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="RetinaBoundary.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -123,6 +126,12 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="RetinaSegmentModel.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="SegmBufferPool.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="SegmImageOps.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="RetinaBoundary.h">

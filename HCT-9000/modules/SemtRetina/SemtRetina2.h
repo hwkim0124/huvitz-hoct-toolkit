@@ -1,6 +1,7 @@
 #pragma once
 
 #include "RetinaSegmentModel.h"
+#include "SegmBufferPool.h"
 
 #include "MacularSegmenter.h"
 #include "MacularSegmFrame.h"

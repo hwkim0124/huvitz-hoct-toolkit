@@ -4,6 +4,7 @@
 
 #include <string>
 #include <memory>
+#include <vector>
 
 
 namespace cv {
@@ -33,6 +34,8 @@ namespace CppUtil
 		int closeAveraging(CvImage& image);
 
 		bool registerAngioImages(int lineIdx, int imageIdx, CvImage& imgRefer, CvImage& imgRegist, int numIters = 500, double termEps = 1e-4, double ccLimit = 0.85);
+		// Aligns every further image of one line to its first image, as registerAngioImages() does one by one.
+		bool registerAngioRepeats(int lineIdx, std::vector<CvImage>& images, int numIters = 500, double termEps = 1e-4, double ccLimit = 0.85);
 		bool computeTranslation(CvImage& imgRefer, CvImage& imgImage, float& transX, float& transY, float& ecc, int numIters = 500, double termEps = 1e-4, double ccLimit = 0.85);
 
 	private:

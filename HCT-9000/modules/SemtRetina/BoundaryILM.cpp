@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "BoundaryILM.h"
 #include "RetinaSegmenter.h"
+#include "SegmImageOps.h"
 
 #include "CppUtil2.h"
 #include "RetSegm2.h"
@@ -111,10 +112,7 @@ bool SemtRetina::BoundaryILM::reconstructLayer(void)
 
 	auto* edge = resa->sourceRiseEdge();
 	Mat rise = edge->getCvMatConst();
-	Mat matCost;
-	rise.copyTo(matCost);
-	matCost *= -1.0f;
-	matCost.copyTo(this->pathCostMat());
+	rise.convertTo(this->pathCostMat(), CV_32F, -1.0);
 
 	if (!searchPathMinCost()) {
 		return false;
@@ -247,9 +245,11 @@ bool SemtRetina::BoundaryILM::prepareGradientMap(void)
 	const int KERNEL_COLS = crta->getGradientKernelColsILM();
 
 	Mat matSrc = image->getCvMatConst();
-	Mat kernel = Mat::zeros(KERNEL_ROWS, KERNEL_COLS, CV_32F);
-	kernel.rowRange(0, KERNEL_ROWS / 2).setTo(-1.0f);
-	kernel.rowRange(KERNEL_ROWS / 2 + 1, KERNEL_ROWS).setTo(1.0f);
+	// The kernel is constant along each row, so it is applied as a row sum and a column filter.
+	Mat kernelX = Mat::ones(1, KERNEL_COLS, CV_32F);
+	Mat kernelY = Mat::zeros(KERNEL_ROWS, 1, CV_32F);
+	kernelY.rowRange(0, KERNEL_ROWS / 2).setTo(-1.0f);
+	kernelY.rowRange(KERNEL_ROWS / 2 + 1, KERNEL_ROWS).setTo(1.0f);
 
 	// Normalized gradient map by the intensity image.
 	{
@@ -259,13 +259,13 @@ bool SemtRetina::BoundaryILM::prepareGradientMap(void)
 		Mat matDst, matGrad, matOut;
 
 		cv::copyMakeBorder(matSrc, matDst, 9, 9, 0, 0, cv::BORDER_CONSTANT, mean);
-		matDst.setTo(gmax, (matDst > gmax));
-		cv::filter2D(matDst, matGrad, CV_32F, kernel, Point(-1, -1), 0.0, cv::BORDER_REFLECT);
+		clampAbove(matDst, saturate_cast<uchar>(gmax));
+		cv::sepFilter2D(matDst, matGrad, CV_32F, kernelX, kernelY, Point(-1, -1), 0.0, cv::BORDER_REFLECT);
 		matOut = matGrad(cv::Rect(0, 9, matGrad.cols, matGrad.rows - 18));
 
-		matOut.setTo(0.0f, (matOut < 0.0f));
+		clampBelow(matOut, 0.0f);
 		cv::normalize(matOut, matOut, 0.0, 1.0, cv::NORM_MINMAX);
-		matOut.copyTo(this->pathEdgeMat());
+		this->pathEdgeMat() = matOut;
 	}
 
 	// Normalized probability map by the superficial layer probability.
@@ -275,11 +275,9 @@ bool SemtRetina::BoundaryILM::prepareGradientMap(void)
 
 		auto width = pipe->probMapWidth();
 		auto height = pipe->probMapHeight();
-		auto N = width * height;
 
-		Mat matProb = Mat::zeros(height, width, CV_32F);
-		float* dst = matProb.ptr<float>(0);
-		memcpy(dst, p_rnfl, N * sizeof(float));
+		// Read-only view of the pipeline's probability map.
+		Mat matProb(height, width, CV_32F, const_cast<float*>(p_rnfl));
 		matProb.copyTo(this->pathProbMat());
 	}
 	return true;
@@ -328,7 +326,7 @@ bool SemtRetina::BoundaryILM::preparePathCostMap(void)
 	// cv::add(matProb, matEdge, matCost);
 	cv::multiply(matProb, matEdge, matCost);
 	matCost *= -1.0f;
-	matCost.copyTo(this->pathCostMat());
+	this->pathCostMat() = matCost;
 	return true;
 }
 

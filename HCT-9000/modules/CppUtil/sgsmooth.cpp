@@ -18,6 +18,8 @@
 #include <stddef.h>             // for size_t
 #include <math.h>               // for fabs  
 #include <vector>
+#include <map>
+#include <tuple>
 
 #include "sgsmooth.h"
 
@@ -437,6 +439,22 @@ static int partial_pivot(float_mat &A, const size_t row, const size_t col,
 		return res;
 	}
 
+	//! savitzky golay coefficients for the unit vector at 'pos' of a window. They depend only
+	//! on (window, pos, deg) and the fit is costly, so each thread keeps the ones it has used.
+	static const float_vect &sg_coeff_cached(const int window, const int pos, const int deg)
+	{
+		thread_local std::map<std::tuple<int, int, int>, float_vect> cache;
+
+		const auto key = std::make_tuple(window, pos, deg);
+		auto it = cache.find(key);
+		if (it == cache.end()) {
+			float_vect b(window, 0.0);
+			b[pos] = 1.0;
+			it = cache.emplace(key, sg_coeff(b, deg)).first;
+		}
+		return it->second;
+	}
+
 	/*! \brief savitzky golay smoothing.
 	*
 	* This method means fitting a polynome of degree 'deg' to a sliding window
@@ -491,10 +509,7 @@ static int partial_pivot(float_mat &A, const size_t row, const size_t col,
 #pragma omp parallel for private(i,j) schedule(static)
 #endif    
 		for (i = 0; i < width; ++i) {
-			float_vect b1(window, 0.0);
-			b1[i] = 1.0;
-
-			const float_vect c1(sg_coeff(b1, deg));
+			const float_vect &c1 = sg_coeff_cached(window, i, deg);
 			for (j = 0; j < window; ++j) {
 				res[i] += c1[j] * v[j];
 				res[endidx - i] += c1[j] * v[endidx - j];
@@ -502,9 +517,7 @@ static int partial_pivot(float_mat &A, const size_t row, const size_t col,
 		}
 
 		// now loop over rest of data. reusing the "symmetric" coefficients.
-		float_vect b2(window, 0.0);
-		b2[width] = 1.0;
-		const float_vect c2(sg_coeff(b2, deg));
+		const float_vect &c2 = sg_coeff_cached(window, width, deg);
 
 #if defined(_OPENMP)
 #pragma omp parallel for private(i,j) schedule(static)

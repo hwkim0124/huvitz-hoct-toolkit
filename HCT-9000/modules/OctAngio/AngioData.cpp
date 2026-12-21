@@ -355,7 +355,10 @@ bool OctAngio::AngioData::alignRepeatedAmplitudes(int lines, int repeats, bool a
 		return true;
 	}
 
-	auto n_workers = std::thread::hardware_concurrency();
+	// The alignment is held back by memory traffic more than by computation: with one worker per logical
+	// processor the workers wait for each other. One per two logical processors, and at most 8, was the
+	// fastest on an 8-core (16-thread) PC.
+	const unsigned int n_workers = std::min(8u, std::max(1u, std::thread::hardware_concurrency() / 2));
 	std::vector<std::vector<int>> tasks(n_workers);
 
 	for (int i = 0; i < lines; i++) {
@@ -371,10 +374,8 @@ bool OctAngio::AngioData::alignRepeatedAmplitudes(int lines, int repeats, bool a
 				CvProcess cvProc;
 
 				for (int i : tasks[k]) {
-					for (int j = 1; j < amplitudes[i].size(); j++) {
-						// The default ecc threshold between iterations should be smaller than 0.001.
-						bool result = cvProc.registerAngioImages(i, j, amplitudes[i][0], amplitudes[i][j], 500, 1e-4);
-					}
+					// The default ecc threshold between iterations should be smaller than 0.001.
+					bool result = cvProc.registerAngioRepeats(i, amplitudes[i], 500, 1e-4);
 				}
 				/*
 				for (int i : tasks[k]) {
@@ -428,7 +429,9 @@ bool OctAngio::AngioData::computeSequentialDisplacements(int lines, int repeats,
 				CvProcess cvProc;
 
 				for (int i : tasks[k]) {
-					for (int j = 1; j < amplitudes[i].size(); j++) {
+					// One estimate per line: it compares the first repeats of two neighbouring lines, so 
+					// running it again for every further repeat only reproduced the same values.
+					if (amplitudes[i].size() > 1) {
 						float tx, ty, ecc;
 						bool result = cvProc.computeTranslation(amplitudes[i - 1][0], amplitudes[i][0], tx, ty, ecc, 500, 1e-4);
 						if (result) {

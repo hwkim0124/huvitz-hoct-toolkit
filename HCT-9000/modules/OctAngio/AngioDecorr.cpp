@@ -5,6 +5,8 @@
 #include "AngioData.h"
 #include "CppUtil2.h"
 
+#include <ppl.h>
+
 using namespace CppUtil;
 using namespace OctAngio;
 using namespace std;
@@ -17,6 +19,17 @@ using namespace cv;
 
 #include <boost\range\combine.hpp>
 #include <boost\range\irange.hpp>
+
+
+namespace
+{
+	// std::pow(x, 2.0f) as one plain call. When std::pow sits in a simple loop the compiler swaps in its 
+	// vector version, which rounds some values differently and so changes the angiogram. 
+	__declspec(noinline) float squareByPow(float x)
+	{
+		return std::pow(x, 2.0f);
+	}
+}
 
 
 struct AngioDecorr::AngioDecorrImpl
@@ -229,10 +242,9 @@ auto OctAngio::AngioDecorr::calculateSignals(const AngioLayout& layout, const An
 	getImpl().differentials = vector<CvImage>(lines);
 	getImpl().intensities = vector<CvImage>(lines);
 
-	auto decorr_max = vector<float>(lines);
-	auto differ_max = vector<float>(lines);
-	auto decorr_min = vector<float>(lines);
-	auto differ_min = vector<float>(lines);
+	if (lines <= 0) {
+		return true;
+	}
 
 	// Retian region in where signals calculated. 
 	LayerArrays layers1 = layers.getUpperLayers(DECORR_UPPER_LAYER_TYPE, DECORR_UPPER_LAYER_OFFSET);
@@ -242,148 +254,149 @@ auto OctAngio::AngioDecorr::calculateSignals(const AngioLayout& layout, const An
 	LayerArrays nfls = layers.getUpperLayers(OcularLayerType::NFL);
 	LayerArrays opls = layers.getUpperLayers(OcularLayerType::OPL);
 	LayerArrays ioss = layers.getUpperLayers(OcularLayerType::IOS);
-	LayerArrays brms = layers.getLowerLayers(OcularLayerType::BRM);
 
-	auto n_workers = std::thread::hardware_concurrency();
-	std::vector<std::vector<int>> tasks(n_workers);
+	const auto width = data.getAmplitudes()[0][0].getWidth();
+	const auto height = data.getAmplitudes()[0][0].getHeight();
+	const auto macular = layout.isMacularScan();
 
-	for (int i = 0; i < lines; i++) {
-		int k = i % n_workers;
-		tasks[k].push_back(i);
-	}
+	// Every pixel gets exactly the values it got before: the same sums, the same std::pow results for the 
+	// same inputs and the same order of repeat pairs. Only the work shared between the pairs (the axial 
+	// average and the square of each repeat) is now done once per repeat instead of once per pair, and 
+	// the images are walked row by row and written in place.
+	concurrency::parallel_for(0, lines, [&](int line_idx)
+	{
+		const auto& images = data.getAmplitudes()[line_idx];
+		const auto& uppers = layers1[line_idx];
+		const auto& lowers = layers2[line_idx];
+		const auto& ilmList = ilms[line_idx];
+		const auto& nflList = nfls[line_idx];
+		const auto& oplList = opls[line_idx];
+		const auto& iosList = ioss[line_idx];
 
-	std::vector<std::thread> workers;
-	for (unsigned int k = 0; k < n_workers; k++) {
-		if (tasks[k].size() > 0) {
-			workers.push_back(std::thread([tasks, k, &layout, &data, &layers1, &layers2, &ilms, &nfls, &opls, &ioss, &brms,
-				avgOffsetInn, avgOffsetOut, overlaps, threshRatioInn, threshRatioOut,
-				&decorr_max, &decorr_min, &differ_max, &differ_min, this]()
-				{
-					auto width = data.getAmplitudes()[0][0].getWidth();
-					auto height = data.getAmplitudes()[0][0].getHeight();
-					auto repeats = layout.numberOfRepeats();
+		auto bg_mean = getImpl().amplitMeans[line_idx];
+		auto bg_stdv = getImpl().amplitStdevs[line_idx];
+		auto athresh = getImpl().amplitThresholds[line_idx];
+		LogD() << "Angio line: " << line_idx << ", mean: " << bg_mean << ", stdev: " << bg_stdv << ", thresh: " << athresh;
 
-					for (int line_idx : tasks[k]) {
-						vector<float> decorrs = vector<float>(width * height, 0.0f);
-						vector<float> differs = vector<float>(width * height, 0.0f);
-						vector<float> intenss = vector<float>(width * height, 0.0f);
-
-						const auto& images = data.getAmplitudes()[line_idx];
-						const auto& uppers = layers1[line_idx];
-						const auto& lowers = layers2[line_idx];
-
-						auto bg_mean = getImpl().amplitMeans[line_idx];
-						auto bg_stdv = getImpl().amplitStdevs[line_idx];
-						auto athresh = getImpl().amplitThresholds[line_idx];
-						LogD() << "Angio line: " << line_idx << ", mean: " << bg_mean << ", stdev: " << bg_stdv << ", thresh: " << athresh;
-						/*
-						const auto thresh1 = getImpl().layerThreshold1[line_idx];
-						const auto thresh2 = getImpl().layerThreshold2[line_idx];
-						const auto thresh3 = getImpl().layerThreshold3[line_idx];
-						LogD() << "Angio line: " << line_idx << ", mean: " << bg_mean << ", stdev: " << bg_stdv << ", thresh: " << athresh << ", regional : " << thresh1 << ", " << thresh2 << ", " << thresh3;
-						*/
-
-						vector<pair<int, int>> list;
-						for (auto t = 1; t < images.size(); t++) {
-							for (auto u = 0; u < (images.size() - t); u++) {
-								list.emplace_back(u, u + t);
-							}
-						}
-
-						auto lsize = list.size();
-						for (auto pair : list) {
-							auto img1 = pair.first;
-							auto img2 = pair.second;
-							auto p1 = (float*)images[img1].getBitsData();
-							auto p2 = (float*)images[img2].getBitsData();
-
-							for (auto c = 0; c < width; c++) {
-								auto r1 = uppers[c];
-								auto r2 = lowers[c];
-
-								const auto ilm = ilms[line_idx][c];
-								const auto nfl = nfls[line_idx][c];
-								const auto opl = opls[line_idx][c];
-								const auto ios = ioss[line_idx][c];
-								const auto brm = brms[line_idx][c];
-
-								for (auto r = r1; r <= r2; r++) {
-									auto idx1 = r * width + c;
-									auto y1 = r + (r < ios ? avgOffsetInn * -1 : avgOffsetOut * -1);
-									auto y2 = r + (r < ios ? avgOffsetInn * +1 : avgOffsetOut * +1);
-
-									y1 = max(y1, 0);
-									y2 = min(y2, height - 1);
-
-									float a1 = 0.0f;
-									float a2 = 0.0f;
-									int count = 0; 
-									for (int y = y1; y <= y2; y++) {
-										auto idx2 = y * width + c;
-										a1 += p1[idx2];
-										a2 += p2[idx2];
-										count += 1;
-									}
-									a1 /= count;
-									a2 /= count;
-
-									auto diff = 0.0f;
-									auto deco = 0.0f;
-									auto ints = (a1 + a2) / 2;
-									auto thresh = athresh * (r < ios ? threshRatioInn : threshRatioOut);
-
-									if ((a1 >= thresh || a2 >= thresh)) {
-										deco = (std::pow((a1 - a2), 2.0f) / (std::pow(a1, 2.0f) + std::pow(a2, 2.0f)));
-									}
-									if ((a1 >= thresh || a2 >= thresh)) {
-										diff = fabs(a1 - a2);
-									}
-									
-									if (layout.isMacularScan()) {
-										const auto AVASCULAR_HEIGHT = 7;
-										if (r <= min(nfl + AVASCULAR_HEIGHT, opl)) {
-											auto dmax = (float)((nfl + AVASCULAR_HEIGHT) - ilm);
-											auto dist = (float)(r - ilm);
-											auto supp = (dmax > 0 ? (1.0f - (dist / dmax)) : 0.0f);
-											diff = deco * diff * supp;
-										}
-									}
-									differs[idx1] = max(differs[idx1], diff);
-									decorrs[idx1] = max(decorrs[idx1], deco);
-									intenss[idx1] = max(intenss[idx1], ints);
-								}
-							}
-						}
-
-						decorr_max[line_idx] = *std::max_element(decorrs.begin(), decorrs.end());
-						differ_max[line_idx] = *std::max_element(differs.begin(), differs.end());
-						decorr_min[line_idx] = *std::min_element(decorrs.begin(), decorrs.end());
-						differ_min[line_idx] = *std::min_element(differs.begin(), differs.end());
-
-						getImpl().decorrelations[line_idx].fromFloat32((const unsigned char*)&decorrs[0], width, height);
-						getImpl().differentials[line_idx].fromFloat32((const unsigned char*)&differs[0], width, height);
-						getImpl().intensities[line_idx].fromFloat32((const unsigned char*)&intenss[0], width, height);
-					};
-				}));
+		vector<pair<int, int>> list;
+		for (auto t = 1; t < images.size(); t++) {
+			for (auto u = 0; u < (images.size() - t); u++) {
+				list.emplace_back(u, u + t);
+			}
 		}
-	}
 
-	std::for_each(workers.begin(), workers.end(), [](std::thread& t) {
-		t.join();
+		const auto count = (int)images.size();
+		vector<const float*> bits(count);
+		vector<float> amps(count);
+		vector<float> sqrs(count);
+		for (auto i = 0; i < count; i++) {
+			bits[i] = (const float*)images[i].getBitsData();
+		}
+
+		Mat decorrs = Mat::zeros(height, width, CV_32FC1);
+		Mat differs = Mat::zeros(height, width, CV_32FC1);
+		Mat intenss = Mat::zeros(height, width, CV_32FC1);
+
+		auto rowMin = height - 1;
+		auto rowMax = 0;
+		for (auto c = 0; c < width; c++) {
+			rowMin = min(rowMin, uppers[c]);
+			rowMax = max(rowMax, lowers[c]);
+		}
+		rowMin = max(rowMin, 0);
+		rowMax = min(rowMax, height - 1);
+
+		for (auto r = rowMin; r <= rowMax; r++) {
+			auto p_deco = decorrs.ptr<float>(r);
+			auto p_diff = differs.ptr<float>(r);
+			auto p_ints = intenss.ptr<float>(r);
+
+			for (auto c = 0; c < width; c++) {
+				if (r < uppers[c] || r > lowers[c]) {
+					continue;
+				}
+
+				const auto ilm = ilmList[c];
+				const auto nfl = nflList[c];
+				const auto opl = oplList[c];
+				const auto ios = iosList[c];
+
+				auto y1 = r + (r < ios ? avgOffsetInn * -1 : avgOffsetOut * -1);
+				auto y2 = r + (r < ios ? avgOffsetInn * +1 : avgOffsetOut * +1);
+
+				y1 = max(y1, 0);
+				y2 = min(y2, height - 1);
+
+				auto thresh = athresh * (r < ios ? threshRatioInn : threshRatioOut);
+
+				// Axial average of each repeat.
+				bool isOver = false;
+				for (auto i = 0; i < count; i++) {
+					float a = 0.0f;
+					int n = 0;
+					for (int y = y1; y <= y2; y++) {
+						a += bits[i][y * width + c];
+						n += 1;
+					}
+					a /= n;
+					amps[i] = a;
+					isOver = (isOver || a >= thresh);
+				}
+
+				// With one repeat over the threshold, every repeat is in a pair that passes it.
+				if (isOver) {
+					for (auto i = 0; i < count; i++) {
+						sqrs[i] = squareByPow(amps[i]);
+					}
+				}
+
+				bool isAvascular = false;
+				auto supp = 0.0f;
+				if (macular) {
+					const auto AVASCULAR_HEIGHT = 7;
+					if (r <= min(nfl + AVASCULAR_HEIGHT, opl)) {
+						auto dmax = (float)((nfl + AVASCULAR_HEIGHT) - ilm);
+						auto dist = (float)(r - ilm);
+						supp = (dmax > 0 ? (1.0f - (dist / dmax)) : 0.0f);
+						isAvascular = true;
+					}
+				}
+
+				auto diffMax = 0.0f;
+				auto decoMax = 0.0f;
+				auto intsMax = 0.0f;
+
+				for (const auto& pair : list) {
+					const auto a1 = amps[pair.first];
+					const auto a2 = amps[pair.second];
+
+					auto diff = 0.0f;
+					auto deco = 0.0f;
+					auto ints = (a1 + a2) / 2;
+
+					if ((a1 >= thresh || a2 >= thresh)) {
+						deco = (squareByPow(a1 - a2) / (sqrs[pair.first] + sqrs[pair.second]));
+						diff = fabs(a1 - a2);
+					}
+					if (isAvascular) {
+						diff = deco * diff * supp;
+					}
+
+					diffMax = max(diffMax, diff);
+					decoMax = max(decoMax, deco);
+					intsMax = max(intsMax, ints);
+				}
+
+				p_diff[c] = diffMax;
+				p_deco[c] = decoMax;
+				p_ints[c] = intsMax;
+			}
+		}
+
+		getImpl().decorrelations[line_idx].getCvMat() = decorrs;
+		getImpl().differentials[line_idx].getCvMat() = differs;
+		getImpl().intensities[line_idx].getCvMat() = intenss;
 	});
-
-	float mean1 = 0.0f, stdev1 = 0.0f;
-	float mean2 = 0.0f, stdev2 = 0.0f;
-	double minval1 = 0.0, maxval1 = 0.0;
-	double minval2 = 0.0, maxval2 = 0.0;
-	for (int i = 0; i < lines; i++) {
-		getImpl().decorrelations[i].getMeanStddev(&mean1, &stdev1);
-		getImpl().differentials[i].getMeanStddev(&mean2, &stdev2);
-		minval1 = decorr_min[i]; maxval1 = decorr_max[i];
-		minval2 = differ_min[i]; maxval2 = differ_max[i];
-		// LogD() << "Line index: " << i << ", decorr. mean: " << mean1 << ", stdev: " << stdev1 << ", min: " << minval1 << ", max: " << maxval1;
-		// LogD() << "Line index: " << i << ", differ. mean: " << mean2 << ", stdev: " << stdev2 << ", min: " << minval2 << ", max: " << maxval2;
-	}
 
 	auto msec = CppUtil::ClockTimer::elapsedMsec();
 	LogD() << "Angio signal calculated, elapsed: " << msec;

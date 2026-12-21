@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "BoundaryRPE.h"
 #include "RetinaSegmenter.h"
+#include "SegmImageOps.h"
 
 #include "CppUtil2.h"
 #include "RetSegm2.h"
@@ -132,10 +133,7 @@ bool SemtRetina::BoundaryRPE::reconstructLayer(void)
 	auto* edge = resa->sourceRiseEdge();
 	Mat fall = edge->getCvMatConst();
 
-	Mat matCost;
-	fall.copyTo(matCost);
-	matCost *= -1.0f;
-	matCost.copyTo(this->pathCostMat());
+	fall.convertTo(this->pathCostMat(), CV_32F, -1.0);
 	
 	if (!searchPathMinCost()) {
 		return false;
@@ -250,9 +248,11 @@ bool SemtRetina::BoundaryRPE::prepareGradientMap(void)
 	const int KERNEL_COLS = crta->getGradientKernelColsRPE();
 
 	Mat matSrc = image->getCvMatConst();
-	Mat kernel = Mat::zeros(KERNEL_ROWS, KERNEL_COLS, CV_32F);
-	kernel.rowRange(0, KERNEL_ROWS / 2).setTo(-1.0f);
-	kernel.rowRange(KERNEL_ROWS / 2 + 1, KERNEL_ROWS).setTo(1.0f);
+	// The kernel is constant along each row, so it is applied as a row sum and a column filter.
+	Mat kernelX = Mat::ones(1, KERNEL_COLS, CV_32F);
+	Mat kernelY = Mat::zeros(KERNEL_ROWS, 1, CV_32F);
+	kernelY.rowRange(0, KERNEL_ROWS / 2).setTo(-1.0f);
+	kernelY.rowRange(KERNEL_ROWS / 2 + 1, KERNEL_ROWS).setTo(1.0f);
 
 	{
 		auto mean = image->imageMean();
@@ -261,13 +261,13 @@ bool SemtRetina::BoundaryRPE::prepareGradientMap(void)
 		Mat matDst, matGrad, matOut;
 
 		cv::copyMakeBorder(matSrc, matDst, 9, 9, 0, 0, cv::BORDER_CONSTANT, mean);
-		matDst.setTo(gmax, (matDst > gmax));
-		cv::filter2D(matDst, matGrad, CV_32F, kernel, Point(-1, -1), 0.0, cv::BORDER_REFLECT);
+		clampAbove(matDst, saturate_cast<uchar>(gmax));
+		cv::sepFilter2D(matDst, matGrad, CV_32F, kernelX, kernelY, Point(-1, -1), 0.0, cv::BORDER_REFLECT);
 		matOut = matGrad(cv::Rect(0, 9, matGrad.cols, matGrad.rows - 18));
 
-		matOut.setTo(0.0f, (matOut < 0.0f));
+		clampBelow(matOut, 0.0f);
 		cv::normalize(matOut, matOut, 0.0, 1.0, cv::NORM_MINMAX);
-		matOut.copyTo(this->pathEdgeMat());
+		this->pathEdgeMat() = matOut;
 	}
 	return true;
 }
@@ -278,11 +278,7 @@ bool SemtRetina::BoundaryRPE::preparePathCostMap(void)
 	Mat& matEdge = this->pathEdgeMat();
 	Mat& matProb = this->pathProbMat();
 
-	Mat matCost;
-	matEdge.copyTo(matCost);
-	
-	matCost *= -1.0f;
-	matCost.copyTo(this->pathCostMat());
+	matEdge.convertTo(this->pathCostMat(), CV_32F, -1.0);
 	return true;
 }
 

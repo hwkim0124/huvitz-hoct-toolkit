@@ -61,6 +61,28 @@ const RetinaSegmenter* SemtRetina::RetinaBoundary::retinaSegmenter(void) const
 	return impl().segm;
 }
 
+// Copy of the cost map to accumulate path costs in. The search reads and writes only between
+// the upper and lower limits, so only that range of rows is copied; the rest stays unset.
+static Mat copyRowsWithinLimits(const Mat& matCost, const vector<int>& uppers, const vector<int>& lowers)
+{
+	Mat matAccm(matCost.rows, matCost.cols, matCost.type());
+
+	int row1 = matCost.rows, row2 = -1;
+	for (int c = 0; c < matCost.cols; c++) {
+		row1 = min(row1, uppers[c]);
+		row2 = max(row2, lowers[c]);
+	}
+	row1 = max(row1, 0);
+	row2 = min(row2, matCost.rows - 1);
+
+	if (row1 <= row2) {
+		Mat rows = matAccm.rowRange(row1, row2 + 1);
+		matCost.rowRange(row1, row2 + 1).copyTo(rows);
+	}
+	return matAccm;
+}
+
+
 bool SemtRetina::RetinaBoundary::searchPathMinCost()
 {
 	const auto matCost = impl().matCost;
@@ -75,8 +97,7 @@ bool SemtRetina::RetinaBoundary::searchPathMinCost()
 	float minCost = PATH_COST_MAX;
 	int r, c;
 
-	Mat matAccm;
-	matCost.copyTo(matAccm);
+	Mat matAccm = copyRowsWithinLimits(matCost, uppers, lowers);
 
 	for (int c = 1; c < matCost.cols; c++) {
 		auto y1 = uppers[c];
@@ -161,8 +182,7 @@ bool SemtRetina::RetinaBoundary::searchPathMinCostInRange(void)
 	float minCost = PATH_COST_MAX;
 	int r, c;
 
-	Mat matAccm;
-	matCost.copyTo(matAccm);
+	Mat matAccm = copyRowsWithinLimits(matCost, uppers, lowers);
 
 	for (int c = col_beg + 1; c <= col_end; c++) {
 		auto y1 = uppers[c];

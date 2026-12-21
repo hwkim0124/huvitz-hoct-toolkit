@@ -95,14 +95,20 @@ void SemtRetina::BscanImageData::estimateColSnRatios(float percentBgd, float per
     std::vector<float> objStdevs(cols, 0.0f);
     std::vector<float> snRatios(cols, 0.0f);
 
+    std::vector<float> colValues(rows);
+
     for (int c = 0; c < cols; ++c) {
-        // Extract column as a vector<float>
-        std::vector<float> colValues(rows);
+        // Column values in ascending order for the percentiles. Counting the 256 gray levels
+        // gives the same sequence as sorting.
+        int hist[256] = {};
         for (int r = 0; r < rows; ++r) {
-            colValues[r] = static_cast<float>(matSrc.at<uchar>(r, c));
+            hist[matSrc.at<uchar>(r, c)] += 1;
         }
-        // Sort to compute percentiles
-        std::sort(colValues.begin(), colValues.end());
+        for (int v = 0, n = 0; v < 256; ++v) {
+            for (int k = 0; k < hist[v]; ++k) {
+                colValues[n++] = static_cast<float>(v);
+            }
+        }
 
         // Percentile indices (clamped)
         int idx25 = static_cast<int>(percentBgd * (rows - 1) + 0.5f);

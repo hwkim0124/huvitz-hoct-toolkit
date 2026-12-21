@@ -5,6 +5,7 @@
 #include "OctData2.h"
 #include "SemtSegm2.h"
 #include "SegmScan2.h"
+#include "SemtRetina2.h"
 
 using namespace SegmProc;
 using namespace SemtSegm;
@@ -134,6 +135,8 @@ bool SegmProc::SegmSession::execute(void)
 	for (unsigned int k = 0; k < n_workers; k++) {
 		if (tasks[k].size() > 0) {
 			workers.push_back(std::thread([tasks, k]() {
+				// Segmentation buffers are reused across this worker's B-scans and freed when it ends.
+				SemtRetina::SegmBufferPool buffers;
 				for (auto p : tasks[k]) {
 					bool result = p->performAnalysis();
 					// LogD() << "Result: " << result;
@@ -167,6 +170,7 @@ bool SegmProc::SegmSession::execute(void)
 	for (unsigned int k = 0; k < n_workers; k++) {
 		if (tasks2[k].size() > 0) {
 			workers2.push_back(std::thread([tasks2, k]() {
+				SemtRetina::SegmBufferPool buffers;
 				for (auto p : tasks2[k]) {
 					bool result = p->performAnalysis();
 					// LogD() << "Result: " << result;

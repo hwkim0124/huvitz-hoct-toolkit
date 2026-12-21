@@ -168,7 +168,7 @@ bool SemtRetina::BoundaryONL::prepareGradientMap(void)
 	matImage.convertTo(matGray, CV_32F);
 	cv::normalize(matGray, matGray, 0.0, 1.0, cv::NORM_MINMAX);
 
-	matGray.copyTo(this->pathEdgeMat());
+	this->pathEdgeMat() = matGray;
 	return true;
 }
 
@@ -192,7 +192,7 @@ bool SemtRetina::BoundaryONL::preparePathCostMap(void)
 	auto height = pipe->probMapHeight();
 	auto N = width * height;
 	
-	Mat matProb = Mat::zeros(height, width, CV_32F);
+	Mat matProb(height, width, CV_32F);
 	float* p_prob = matProb.ptr<float>(0);
 	memcpy(p_prob, onls, N * sizeof(float));
 	/*
@@ -223,7 +223,7 @@ bool SemtRetina::BoundaryONL::preparePathCostMap(void)
 	// cv::multiply(matProb, matInvs, matCost);
 
 	matCost *= -1.0f;
-	matCost.copyTo(this->pathCostMat());
+	this->pathCostMat() = matCost;
 	return true;
 }
 

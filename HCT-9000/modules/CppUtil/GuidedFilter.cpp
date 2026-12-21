@@ -229,8 +229,32 @@ cv::Mat CppUtil::guidedFilter(const cv::Mat &I, const cv::Mat &p, int r, double 
 }
 
 
+// Single-channel image that guides itself (p == I). The general filter would compute mean_p,
+// mean_Ip and cov_Ip, which here equal mean_I, mean_II and var_I; the result is the same.
+static cv::Mat selfGuidedFilterMono(const cv::Mat &origI, int r, double eps, int depth)
+{
+	cv::Mat I = (origI.depth() == CV_32F || origI.depth() == CV_64F) ? origI : convertTo(origI, CV_32F);
+
+	cv::Mat mean_I = boxfilter(I, r);
+	cv::Mat mean_II = boxfilter(I.mul(I), r);
+	cv::Mat var_I = mean_II - mean_I.mul(mean_I);
+
+	cv::Mat a = var_I / (var_I + eps);
+	cv::Mat b = mean_I - a.mul(mean_I);
+
+	cv::Mat mean_a = boxfilter(a, r);
+	cv::Mat mean_b = boxfilter(b, r);
+
+	cv::Mat result = mean_a.mul(I) + mean_b;
+	return convertTo(result, depth == -1 ? origI.depth() : depth);
+}
+
+
 cv::Mat CPPUTIL_DLL_API CppUtil::guidedFilter(const cv::Mat & I, int r, double eps, int depth)
 {
+	if (I.channels() == 1) {
+		return selfGuidedFilterMono(I, 2 * r + 1, eps, depth);
+	}
 	cv::Mat p = I;
 	return GuidedFilter(I, r, eps).filter(p, depth);
 }

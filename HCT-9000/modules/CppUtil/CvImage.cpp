@@ -13,6 +13,7 @@
 #include <cstdlib>
 #include <thread>
 #include <algorithm>
+#include <ppl.h>
 
 #include "Logger.h"
 
@@ -530,16 +531,22 @@ void CppUtil::CvImage::applyGaborFilter(int ksize1, int ksize2, int kstep, int o
 	Mat src = getCvMat();
 	Mat res = cv::Mat::zeros(src.size(), src.type());
 
+	// The orientations of one kernel size are filtered side by side. Each response is computed by the 
+	// same calls as before and the responses are merged in the same order, so the result is unchanged.
 	for (int ksz = ksize1; ksz < ksize2; ksz += kstep) {
-		for (int i = 0; i < orients; i++) {
+		std::vector<Mat> outs(orients > 0 ? orients : 0);
+
+		concurrency::parallel_for(0, (int)outs.size(), [&](int i) {
 			double theta = i * CV_PI / orients;
 			auto kernel = cv::getGaborKernel(cv::Size(ksz, ksz), sigma, theta, lambda, gamma, psi);
 			kernel /= (divider * cv::sum(kernel)[0]);
 			kernel.convertTo(kernel, CV_32F);
 
-			Mat out;
-			cv::filter2D(src, out, CV_32F, kernel);
-			res = cv::max(res, out);
+			cv::filter2D(src, outs[i], CV_32F, kernel);
+		});
+
+		for (int i = 0; i < (int)outs.size(); i++) {
+			res = cv::max(res, outs[i]);
 		}
 	}
 

@@ -217,6 +217,7 @@
     <ClCompile Include="RetinaSegmenter.cpp" />
     <ClCompile Include="RetinaSegmFrame.cpp" />
     <ClCompile Include="RetinaSegmentModel.cpp" />
+    <ClCompile Include="SegmBufferPool.cpp" />
     <ClCompile Include="SemtRetina.cpp" />
     <ClCompile Include="stdafx.cpp">
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">Create</PrecompiledHeader>
@@ -253,6 +254,8 @@
     <ClInclude Include="RetinaSegmenter.h" />
     <ClInclude Include="RetinaSegmFrame.h" />
     <ClInclude Include="RetinaSegmentModel.h" />
+    <ClInclude Include="SegmBufferPool.h" />
+    <ClInclude Include="SegmImageOps.h" />
     <ClInclude Include="SemtRetina.h" />
     <ClInclude Include="SemtRetina2.h" />
     <ClInclude Include="SemtRetinaDef.h" />

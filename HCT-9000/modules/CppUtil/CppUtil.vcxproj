@@ -212,6 +212,7 @@
     <ClCompile Include="ClockTimer.cpp" />
     <ClCompile Include="CppUtil.cpp" />
     <ClCompile Include="CubicSpline.cpp" />
+    <ClCompile Include="CvAlign.cpp" />
     <ClCompile Include="CvHelper.cpp" />
     <ClCompile Include="CvImage.cpp" />
     <ClCompile Include="CvProcess.cpp" />
@@ -244,6 +245,7 @@
     <ClInclude Include="CppUtil2.h" />
     <ClInclude Include="CppUtilDef.h" />
     <ClInclude Include="CubicSpline.h" />
+    <ClInclude Include="CvAlign.h" />
     <ClInclude Include="CvHelper.h" />
     <ClInclude Include="CvImage.h" />
     <ClInclude Include="CvProcess.h" />

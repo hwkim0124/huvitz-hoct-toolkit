@@ -28,6 +28,10 @@ namespace SemtRetina
 	constexpr int SAMPLE_HEIGHT_S = 384; // 768;
 	constexpr int SAMPLE_HEIGHT_M = 768;
 
+	// Angio scans are resampled to the S size and go through the S model; the others use the M size and model.
+	// With true, every scan uses the S size and model.
+	constexpr bool SAMPLE_ALL_SCANS_AS_S = false;
+
 	constexpr int COARSE_WIDTH_S = 384;
 	constexpr int COARSE_WIDTH_M = 512;
 	constexpr int COARSE_HEIGHT_S = 384; // 768;

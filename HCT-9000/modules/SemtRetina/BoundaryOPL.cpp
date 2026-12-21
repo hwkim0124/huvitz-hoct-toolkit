@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "BoundaryOPL.h"
 #include "RetinaSegmenter.h"
+#include "SegmImageOps.h"
 
 #include "CppUtil2.h"
 #include "RetSegm2.h"
@@ -123,10 +124,7 @@ bool SemtRetina::BoundaryOPL::reconstructLayer(void)
 
 	auto* edge = resa->sourceFallEdge();
 	Mat fall = edge->getCvMatConst();
-	Mat matCost;
-	fall.copyTo(matCost);
-	matCost *= -1.0f;
-	matCost.copyTo(this->pathCostMat());
+	fall.convertTo(this->pathCostMat(), CV_32F, -1.0);
 
 	if (!searchPathMinCost()) {
 		return false;
@@ -233,17 +231,21 @@ bool SemtRetina::BoundaryOPL::prepareGradientMap(void)
 	auto* segm = retinaSegmenter();
 	auto* crta = segm->retinaSegmCriteria();
 	auto* resa = segm->bscanResampler();
+	auto* band = segm->retinaBandExtractor();
 	auto* image = resa->imageCoarse();
 
 	const int KERNEL_ROWS = crta->getGradientKernelRowsOPL();
 	const int KERNEL_COLS = crta->getGradientKernelColsOPL();
 
 	Mat matSrc = image->getCvMatConst();
-	Mat kernel = Mat::zeros(KERNEL_ROWS, KERNEL_COLS, CV_32F);
-	kernel.rowRange(0, KERNEL_ROWS / 2).setTo(+1.0f);
-	kernel.rowRange(KERNEL_ROWS / 2 + 1, KERNEL_ROWS).setTo(-1.0f);
+	// The kernel is constant along each row, so it is applied as a row sum and a column filter.
+	Mat kernelX = Mat::ones(1, KERNEL_COLS, CV_32F);
+	Mat kernelY = Mat::zeros(KERNEL_ROWS, 1, CV_32F);
+	kernelY.rowRange(0, KERNEL_ROWS / 2).setTo(+1.0f);
+	kernelY.rowRange(KERNEL_ROWS / 2 + 1, KERNEL_ROWS).setTo(-1.0f);
 
-	{
+	// preparePathCostMap() reads the image edge map only inside the optic disc.
+	if (band->isNerveHeadRangeValid()) {
 		auto mean = image->imageMean();
 		auto stdv = image->imageStdev();
 		int gmax = (int)(mean + stdv * 2.0f);
@@ -251,12 +253,15 @@ bool SemtRetina::BoundaryOPL::prepareGradientMap(void)
 
 		cv::copyMakeBorder(matSrc, matDst, 9, 9, 0, 0, cv::BORDER_CONSTANT, mean);
 		// matDst.setTo(gmax, (matDst > gmax));
-		cv::filter2D(matDst, matGrad, CV_32F, kernel, Point(-1, -1), 0.0, cv::BORDER_REFLECT);
+		cv::sepFilter2D(matDst, matGrad, CV_32F, kernelX, kernelY, Point(-1, -1), 0.0, cv::BORDER_REFLECT);
 		matOut = matGrad(cv::Rect(0, 9, matGrad.cols, matGrad.rows - 18));
 
-		matOut.setTo(0.0f, (matOut < 0.0f));
+		clampBelow(matOut, 0.0f);
 		cv::normalize(matOut, matOut, 0.0, 1.0, cv::NORM_MINMAX);
-		matOut.copyTo(this->pathEdgeMat());
+		this->pathEdgeMat() = matOut;
+	}
+	else {
+		this->pathEdgeMat().release();
 	}
 
 	{
@@ -265,21 +270,19 @@ bool SemtRetina::BoundaryOPL::prepareGradientMap(void)
 
 		auto width = pipe->probMapWidth();
 		auto height = pipe->probMapHeight();
-		auto N = width * height;
 
-		Mat matProb = Mat::zeros(height, width, CV_32F);
-		float* dst = matProb.ptr<float>(0);
-		memcpy(dst, p_opls, N * sizeof(float));
+		// Read-only view of the pipeline's probability map.
+		Mat matProb(height, width, CV_32F, const_cast<float*>(p_opls));
 
 		Mat matDst, matGrad, matOut;
 		auto mean = cv::mean(matProb);
 		cv::copyMakeBorder(matProb, matDst, 9, 9, 0, 0, cv::BORDER_CONSTANT, mean);
-		cv::filter2D(matDst, matGrad, CV_32F, kernel, Point(-1, -1), 0.0, cv::BORDER_REFLECT);
+		cv::sepFilter2D(matDst, matGrad, CV_32F, kernelX, kernelY, Point(-1, -1), 0.0, cv::BORDER_REFLECT);
 		matOut = matGrad(cv::Rect(0, 9, matGrad.cols, matGrad.rows - 18));
 
-		matOut.setTo(0.0f, (matOut < 0.0f));
+		clampBelow(matOut, 0.0f);
 		cv::normalize(matOut, matOut, 0.0, 1.0, cv::NORM_MINMAX);
-		matOut.copyTo(this->pathProbMat());
+		this->pathProbMat() = matOut;
 	}
 	return true;
 }
@@ -317,12 +320,8 @@ bool SemtRetina::BoundaryOPL::preparePathCostMap(void)
 		}
 	}
 
-	Mat matCost;
-	matProb.copyTo(matCost);
+	matProb.convertTo(this->pathCostMat(), CV_32F, -1.0);
 	// cv::multiply(matProb, matEdge, matCost);
-
-	matCost *= -1.0f;
-	matCost.copyTo(this->pathCostMat());
 	return true;
 }
 

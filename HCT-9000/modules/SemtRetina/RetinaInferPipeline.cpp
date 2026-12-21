@@ -2,11 +2,13 @@
 #include "RetinaInferPipeline.h"
 #include "RetinaSegmenter.h"
 #include "RetinaSegmentModel.h"
+#include "SegmBufferPool.h"
 
 #include "CppUtil2.h"
 #include "RetSegm2.h"
 
 #include <algorithm>
+#include <utility>
 
 using namespace SemtRetina;
 using namespace RetSegm;
@@ -19,8 +21,9 @@ struct RetinaInferPipeline::RetinaInferPipelineImpl
 {
 	const RetinaSegmenter* segm = nullptr;
 
-	vector<float> probMaps;
-	vector<int> indices;
+	// Image-sized, so they come from the thread's buffer pool.
+	SegmBufferVector<float> probMaps;
+	SegmBufferVector<int> indices;
 	int map_width = 0;
 	int map_height = 0;
 
@@ -55,15 +58,23 @@ bool SemtRetina::RetinaInferPipeline::inferProbabilityMaps(void)
 	int width = image->getWidth();
 	int height = image->getHeight();
 
-	int input_w = (resa->isAngio() ? RetinaSegmentModel::inputWidthS() : RetinaSegmentModel::inputWidthM());
-	int input_h = (resa->isAngio() ? RetinaSegmentModel::inputHeightS() : RetinaSegmentModel::inputHeightM());
+	int input_w = (resa->isSampleSizeS() ? RetinaSegmentModel::inputWidthS() : RetinaSegmentModel::inputWidthM());
+	int input_h = (resa->isSampleSizeS() ? RetinaSegmentModel::inputHeightS() : RetinaSegmentModel::inputHeightM());
 	int n_class = RetinaSegmentModel::numberOfClasses();
 
-	CvImage input;
-	cv::resize(image->getCvMatConst(), input.getCvMat(), Size(input_w, input_h), 0.0, 0.0, INTER_AREA);
+	// The sample has the network's size with the current models, and a resize would only copy.
+	const bool sameSize = (width == input_w && height == input_h && image->getCvMatConst().isContinuous());
 
-	int map_size = (resa->isAngio() ? RetinaSegmentModel::outputProbMapSizeS() : RetinaSegmentModel::outputProbMapSizeM());
-	auto probs = vector<float>(map_size);
+	CvImage input;
+	if (sameSize) {
+		input.getCvMat() = image->getCvMatConst();
+	}
+	else {
+		cv::resize(image->getCvMatConst(), input.getCvMat(), Size(input_w, input_h), 0.0, 0.0, INTER_AREA);
+	}
+
+	int map_size = (resa->isSampleSizeS() ? RetinaSegmentModel::outputProbMapSizeS() : RetinaSegmentModel::outputProbMapSizeM());
+	auto probs = SegmBufferVector<float>(map_size);
 
 	auto* p_data = input.getCvMatConst().data;
 	float* p_prob = probs.data();
@@ -72,26 +83,31 @@ bool SemtRetina::RetinaInferPipeline::inferProbabilityMaps(void)
 		return false;
 	}
 
-	cv::Mat src(input_h, input_w, CV_MAKETYPE(CV_32F, n_class), const_cast<float*>(p_prob));
-	cv::Mat dst;
-
-	cv::resize(src, dst, cv::Size(width, height), 0.0, 0.0, INTER_LINEAR);
-	std::vector<float> output;
-	if (dst.isContinuous()) {
-		output.assign((float*)dst.datastart, (float*)dst.dataend);
+	SegmBufferVector<float> output;
+	if (sameSize) {
+		output = std::move(probs);
 	}
 	else {
-		for (int i = 0; i < dst.rows; ++i) {
-			const float* row_ptr = dst.ptr<float>(i);
-			output.insert(output.end(), row_ptr, row_ptr + dst.cols * n_class);
+		cv::Mat src(input_h, input_w, CV_MAKETYPE(CV_32F, n_class), const_cast<float*>(p_prob));
+		cv::Mat dst;
+
+		cv::resize(src, dst, cv::Size(width, height), 0.0, 0.0, INTER_LINEAR);
+		if (dst.isContinuous()) {
+			output.assign((float*)dst.datastart, (float*)dst.dataend);
+		}
+		else {
+			for (int i = 0; i < dst.rows; ++i) {
+				const float* row_ptr = dst.ptr<float>(i);
+				output.insert(output.end(), row_ptr, row_ptr + dst.cols * n_class);
+			}
 		}
 	}
 
 	impl().map_width = width;
 	impl().map_height = height;
-	impl().probMaps = output;
+	impl().probMaps = std::move(output);
 
-	std::vector<int> indice = vector<int>(width * height, 0);
+	auto indice = SegmBufferVector<int>(width * height, 0);
 	auto* vits = probMapVitreous();
 	auto* rnfl = probMapRnfl();
 	auto* iopl = probMapIplOpl();
@@ -114,7 +130,7 @@ bool SemtRetina::RetinaInferPipeline::inferProbabilityMaps(void)
 		}
 		indice[i] = max_idx;
 	}
-    impl().indices = indice;
+    impl().indices = std::move(indice);
 	return true;
 }
 

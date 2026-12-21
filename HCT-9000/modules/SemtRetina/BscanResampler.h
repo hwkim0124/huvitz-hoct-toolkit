@@ -31,6 +31,7 @@ namespace SemtRetina
 		int sampleHeight(void) const;
 		int sampleIndex(void) const;
 		bool isAngio(void) const;
+		bool isSampleSizeS(void) const;
 
 		float sourcePixelSpaceX(void) const;
 		float sourcePixelSpaceY(void) const;

@@ -1,6 +1,7 @@
 #include "stdafx.h"
 #include "BscanResampler.h"
 #include "RetinaSegmenter.h"
+#include "SegmImageOps.h"
 
 #include "CppUtil2.h"
 #include "RetSegm2.h"
@@ -27,6 +28,7 @@ struct BscanResampler::BscanResamplerImpl
 
 	int sampleIndex = 0;
 	bool isAngio = false;
+	bool isSampleS = false;
 	float rangeX = 0.0f;
 	float rangeY = 0.003f * 768.0f; // 0.003 mm/pixel * 768 pixels = 2.304 mm
 
@@ -63,14 +65,18 @@ bool SemtRetina::BscanResampler::runResampling(OctScanImage image, bool angio)
 	auto src_h = image.getHeight();
 	auto index = image.getIndex();
 
+	// The sample size decides which model infers the B-scan.
+	const bool sampleS = (SAMPLE_ALL_SCANS_AS_S || angio);
+
 	impl().isAngio = angio;
+	impl().isSampleS = sampleS;
 	impl().sampleIndex = index;
 	impl().rangeX = image.getRangeX();
 
 	if (source.fromBitsData(dptr, src_w, src_h)) {
-		auto target_w = (angio ? SAMPLE_WIDTH_S : SAMPLE_WIDTH_M);
-		auto target_h = (angio ? SAMPLE_HEIGHT_S : SAMPLE_HEIGHT_M);
-		
+		auto target_w = (sampleS ? SAMPLE_WIDTH_S : SAMPLE_WIDTH_M);
+		auto target_h = (sampleS ? SAMPLE_HEIGHT_S : SAMPLE_HEIGHT_M);
+
 		if (target_w != src_w || target_h != src_h) {
 			Size size(target_w, target_h);
 			if (target_w > src_w || target_h > src_h) {
@@ -88,8 +94,8 @@ bool SemtRetina::BscanResampler::runResampling(OctScanImage image, bool angio)
 
 		auto coarse_w = target_w;
 		auto coarse_h = target_h;
-		auto radius = (angio ? COARSE_GUIDED_RADIUS_S : COARSE_GUIDED_RADIUS_M);
-		auto epsilon = (angio ? COARSE_GUIDED_EPSILON_S : COARSE_GUIDED_EPSILON_M);
+		auto radius = (sampleS ? COARSE_GUIDED_RADIUS_S : COARSE_GUIDED_RADIUS_M);
+		auto epsilon = (sampleS ? COARSE_GUIDED_EPSILON_S : COARSE_GUIDED_EPSILON_M);
 
 		if (coarse_w != target_w || coarse_h != target_h) {
 			cv::resize(sample.getCvMatConst(), coarse.getCvMat(), Size(coarse_w, coarse_h), 0.0, 0.0, INTER_AREA);
@@ -189,9 +195,11 @@ bool SemtRetina::BscanResampler::createSourceEdgeMaps(void) const
 	const int KERNEL_COLS = 5;
 
 	Mat matSrc = image->getCvMatConst();
-	Mat kernel = Mat::zeros(KERNEL_ROWS, KERNEL_COLS, CV_32F);
-	kernel.rowRange(0, KERNEL_ROWS / 2).setTo(-1.0f);
-	kernel.rowRange(KERNEL_ROWS / 2 + 1, KERNEL_ROWS).setTo(+1.0f);
+	// The kernel is constant along each row, so it is applied as a row sum and a column filter.
+	Mat kernelX = Mat::ones(1, KERNEL_COLS, CV_32F);
+	Mat kernelY = Mat::zeros(KERNEL_ROWS, 1, CV_32F);
+	kernelY.rowRange(0, KERNEL_ROWS / 2).setTo(-1.0f);
+	kernelY.rowRange(KERNEL_ROWS / 2 + 1, KERNEL_ROWS).setTo(+1.0f);
 
 	{
 		auto mean = sample->imageMean();
@@ -201,10 +209,10 @@ bool SemtRetina::BscanResampler::createSourceEdgeMaps(void) const
 		Mat matDst, matGrad, matOut;
 		cv::copyMakeBorder(matSrc, matDst, 9, 9, 0, 0, cv::BORDER_CONSTANT, mean);
 		// matDst.setTo(gmax, (matDst > gmax));
-		cv::filter2D(matDst, matGrad, CV_32F, kernel, Point(-1, -1), 0.0, cv::BORDER_REFLECT);
+		cv::sepFilter2D(matDst, matGrad, CV_32F, kernelX, kernelY, Point(-1, -1), 0.0, cv::BORDER_REFLECT);
 		matOut = matGrad(cv::Rect(0, 9, matGrad.cols, matGrad.rows - 18));
 
-		matOut.setTo(0.0f, (matOut < 0.0f));
+		clampBelow(matOut, 0.0f);
 		cv::normalize(matOut, matOut, 0.0f, 1.0f, cv::NORM_MINMAX);
 		impl().srcRiseEdge.getCvMat() = matOut;
 	}
@@ -217,7 +225,7 @@ bool SemtRetina::BscanResampler::createSourceEdgeMaps(void) const
 		Mat matDst, matGrad, matOut;
 		cv::copyMakeBorder(matSrc, matDst, 9, 9, 0, 0, cv::BORDER_CONSTANT, mean);
 		matDst.setTo(gmin, (matDst < gmin));
-		cv::filter2D(matDst, matGrad, CV_32F, kernel, Point(-1, -1), 0.0, cv::BORDER_REFLECT);
+		cv::sepFilter2D(matDst, matGrad, CV_32F, kernelX, kernelY, Point(-1, -1), 0.0, cv::BORDER_REFLECT);
 		matOut = matGrad(cv::Rect(0, 9, matGrad.cols, matGrad.rows - 18));
 
 		matOut.setTo(0.0f, (matOut < 0.0f));
@@ -225,8 +233,8 @@ bool SemtRetina::BscanResampler::createSourceEdgeMaps(void) const
 		impl().srcRiseEdgeHigh.getCvMat() = matOut;
 	}
 	*/
-	kernel.rowRange(0, KERNEL_ROWS / 2).setTo(+1.0f);
-	kernel.rowRange(KERNEL_ROWS / 2 + 1, KERNEL_ROWS).setTo(-1.0f);
+	kernelY.rowRange(0, KERNEL_ROWS / 2).setTo(+1.0f);
+	kernelY.rowRange(KERNEL_ROWS / 2 + 1, KERNEL_ROWS).setTo(-1.0f);
 
 	{
 		auto mean = sample->imageMean();
@@ -236,10 +244,10 @@ bool SemtRetina::BscanResampler::createSourceEdgeMaps(void) const
 		Mat matDst, matGrad, matOut;
 		cv::copyMakeBorder(matSrc, matDst, 9, 9, 0, 0, cv::BORDER_CONSTANT, mean);
 		// matDst.setTo(gmax, (matDst > gmax));
-		cv::filter2D(matDst, matGrad, CV_32F, kernel, Point(-1, -1), 0.0, cv::BORDER_REFLECT);
+		cv::sepFilter2D(matDst, matGrad, CV_32F, kernelX, kernelY, Point(-1, -1), 0.0, cv::BORDER_REFLECT);
 		matOut = matGrad(cv::Rect(0, 9, matGrad.cols, matGrad.rows - 18));
 
-		matOut.setTo(0.0f, (matOut < 0.0f));
+		clampBelow(matOut, 0.0f);
 		cv::normalize(matOut, matOut, 0.0f, 1.0f, cv::NORM_MINMAX);
 		impl().srcFallEdge.getCvMat() = matOut;
 	}
@@ -253,7 +261,7 @@ bool SemtRetina::BscanResampler::createSourceEdgeMaps(void) const
 		Mat matDst, matGrad, matOut;
 		cv::copyMakeBorder(matSrc, matDst, 9, 9, 0, 0, cv::BORDER_CONSTANT, mean);
 		matDst.setTo(gmin, (matDst < gmin));
-		cv::filter2D(matDst, matGrad, CV_32F, kernel, Point(-1, -1), 0.0, cv::BORDER_REFLECT);
+		cv::sepFilter2D(matDst, matGrad, CV_32F, kernelX, kernelY, Point(-1, -1), 0.0, cv::BORDER_REFLECT);
 		matOut = matGrad(cv::Rect(0, 9, matGrad.cols, matGrad.rows - 18));
 
 		matOut.setTo(0.0f, (matOut < 0.0f));
@@ -298,6 +306,11 @@ bool SemtRetina::BscanResampler::isAngio(void) const
 {
 	auto angio = impl().isAngio;
 	return angio;
+}
+
+bool SemtRetina::BscanResampler::isSampleSizeS(void) const
+{
+	return impl().isSampleS;
 }
 
 float SemtRetina::BscanResampler::sourcePixelSpaceX(void) const
