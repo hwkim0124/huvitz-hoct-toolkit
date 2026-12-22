@@ -83,6 +83,60 @@ namespace
 		return weights;
 	}
 
+	// Weights of cv::warpAffine()'s bilinear interpolation of float images for a source position of
+	// (fx / 32, fy / 32) pixel past a whole pixel: tab[fy * 32 + fx][row tap * 2 + column tap], as
+	// initInterTab1D() and initInterTab2D(INTER_LINEAR, false) of OpenCV 3.4.3 make them.
+	struct LinearWeights
+	{
+		float tab[SHIFT_STEPS * SHIFT_STEPS][4];
+
+		LinearWeights()
+		{
+			const float scale = 1.f / SHIFT_STEPS;
+			float t1[SHIFT_STEPS][2];
+			for (int i = 0; i < SHIFT_STEPS; i++) {
+				const float x = i*scale;
+				t1[i][0] = 1.f - x;
+				t1[i][1] = x;
+			}
+			for (int i = 0; i < SHIFT_STEPS; i++) {
+				for (int j = 0; j < SHIFT_STEPS; j++) {
+					for (int k1 = 0; k1 < 2; k1++) {
+						const float vy = t1[i][k1];
+						for (int k2 = 0; k2 < 2; k2++) {
+							tab[i * SHIFT_STEPS + j][k1 * 2 + k2] = vy*t1[j][k2];
+						}
+					}
+				}
+			}
+		}
+	};
+
+	const LinearWeights& linearWeights()
+	{
+		static const LinearWeights weights;
+		return weights;
+	}
+
+	// A pixel with some of its 2x2 taps outside the image: remapBilinear() of OpenCV 3.4.3 for a constant
+	// border of 0. (sx, sy) is the first tap.
+	inline float linearBorderPixel(const float* S0, size_t sstep, int W, int H, int sx, int sy, const float* w)
+	{
+		if (sx >= W || sx + 1 < 0 || sy >= H || sy + 1 < 0) {
+			return 0.0f;
+		}
+		const float cval = 0.0f;
+		const bool inX0 = (unsigned)sx < (unsigned)W;
+		const bool inX1 = (unsigned)(sx + 1) < (unsigned)W;
+		const bool inY0 = (unsigned)sy < (unsigned)H;
+		const bool inY1 = (unsigned)(sy + 1) < (unsigned)H;
+		const float v0 = (inX0 && inY0) ? S0[sy*sstep + sx] : cval;
+		const float v1 = (inX1 && inY0) ? S0[sy*sstep + sx + 1] : cval;
+		const float v2 = (inX0 && inY1) ? S0[(sy + 1)*sstep + sx] : cval;
+		const float v3 = (inX1 && inY1) ? S0[(sy + 1)*sstep + sx + 1] : cval;
+		return v0*w[0] + v1*w[1] + v2*w[2] + v3*w[3];
+	}
+
 	inline float clampNegative(float v)
 	{
 		return (v < 0.0f ? 0.0f : v);
@@ -204,6 +258,7 @@ bool CppUtil::CvAlign::findTranslationECC(const cv::Mat& smoothedTemplate, const
 	//   the gradients times that mask are the gradients;
 	// - the copy of the warped gradients into the jacobian: they are warped straight into it;
 	// - the template statistics of an iteration whose warped mask is the mask of the iteration before.
+	// The three bilinear warps of an iteration are made by shiftLinear() in one pass.
 	const Mat& templateFloat = smoothedTemplate;
 	const int numberOfParameters = 2;
 	const int numberOfIterations = maxIters;
@@ -275,11 +330,15 @@ bool CppUtil::CvAlign::findTranslationECC(const cv::Mat& smoothedTemplate, const
 	for (int i = 1; (i <= numberOfIterations) && (fabs(rho - last_rho) >= termination_eps); i++)
 	{
 		// warp-back portion of the inputImage and gradients to the coordinate space of the templateImage
-		warpAffine(imageFloat, imageWarped, map, imageWarped.size(), imageFlags);
-		warpAffine(gradientX, gradientXWarped, map, gradientXWarped.size(), imageFlags);
-		warpAffine(gradientY, gradientYWarped, map, gradientYWarped.size(), imageFlags);
-
 		const float* mapPtr = map.ptr<float>(0);
+		const Mat* sources[3] = { &imageFloat, &gradientX, &gradientY };
+		Mat* targets[3] = { &imageWarped, &gradientXWarped, &gradientYWarped };
+		if (!shiftLinear(sources, targets, 3, mapPtr[2], mapPtr[5])) {
+			warpAffine(imageFloat, imageWarped, map, imageWarped.size(), imageFlags);
+			warpAffine(gradientX, gradientXWarped, map, gradientXWarped.size(), imageFlags);
+			warpAffine(gradientY, gradientYWarped, map, gradientYWarped.size(), imageFlags);
+		}
+
 		const double m[6] = { mapPtr[0], mapPtr[1], mapPtr[2], mapPtr[3], mapPtr[4], mapPtr[5] };
 		maskKey.resize(hs + 1);
 		for (int y = 0; y < hs; y++) {
@@ -379,6 +438,101 @@ bool CppUtil::CvAlign::shiftRowsCubic(const cv::Mat& src, cv::Mat& dst, float tr
 		const int Y = Y0 >> SHIFT_BITS;
 		const int sy = saturate_cast<short>(Y >> SHIFT_BITS) - 1;
 		cubicShiftRow(S0, sstep, W, H, sy, weights.tab[Y & (SHIFT_STEPS - 1)], dst.ptr<float>(y));
+	}
+	return true;
+}
+
+
+bool CppUtil::CvAlign::shiftLinear(const cv::Mat* const* src, cv::Mat* const* dst, int n, float transX, float transY)
+{
+	if (n < 1) {
+		return false;
+	}
+	const int W = src[0]->cols;
+	const int H = src[0]->rows;
+	const int DW = dst[0]->cols;
+	const int DH = dst[0]->rows;
+
+	// Shifts far from where cv::warpAffine()'s fixed-point positions saturate; a NaN fails the test too.
+	if (!(fabs(transX) < 4096.0f) || !(fabs(transY) < 4096.0f) ||
+		W < 1 || H < 1 || W >= SHRT_MAX || H >= SHRT_MAX || DW >= SHRT_MAX || DH >= SHRT_MAX) {
+		return false;
+	}
+	for (int k = 0; k < n; k++) {
+		if (src[k]->type() != CV_32FC1 || dst[k]->type() != CV_32FC1 || src[k]->cols != W || src[k]->rows != H ||
+			dst[k]->cols != DW || dst[k]->rows != DH || src[k]->data == dst[k]->data) {
+			return false;
+		}
+	}
+
+	// The source position of a pixel as cv::warpAffine() computes it for this matrix: fixed point with 10
+	// fraction bits, rounded to 1/32 pixel, X = (X0 + x * 1024) >> 5 and Y = Y0(y) >> 5. As x * 1024 is a
+	// multiple of 32, the whole-pixel column offset and the column fraction are the same for every column.
+	const int AB_BITS = 10;
+	const int AB_SCALE = 1 << AB_BITS;
+	const int ROUND_DELTA = AB_SCALE / SHIFT_STEPS / 2;
+	const double M2 = transX;
+	const double M5 = transY;
+	const int X0 = saturate_cast<int>((0.0 * 0 + M2) * AB_SCALE) + ROUND_DELTA;
+	const int X = X0 >> (AB_BITS - SHIFT_BITS);
+	const int ox = X >> SHIFT_BITS;
+	const int fx = X & (SHIFT_STEPS - 1);
+
+	// Columns whose two taps are inside the image: remapBilinear()'s inner pixels, where the row is inside too.
+	int xLo = std::max(0, -ox);
+	int xHi = std::min(DW, W - 1 - ox);
+	if (xHi < xLo) {
+		xLo = xHi = std::min(xLo, DW);
+	}
+
+	const LinearWeights& weights = linearWeights();
+	for (int y = 0; y < DH; y++) {
+		const int Y0 = saturate_cast<int>((1.0 * y + M5) * AB_SCALE) + ROUND_DELTA;
+		const int Y = Y0 >> (AB_BITS - SHIFT_BITS);
+		const int sy = Y >> SHIFT_BITS;
+		const float* w = weights.tab[(Y & (SHIFT_STEPS - 1)) * SHIFT_STEPS + fx];
+		const bool rowInside = (unsigned)sy < (unsigned)std::max(H - 1, 0);
+
+		for (int k = 0; k < n; k++) {
+			const float* S0 = src[k]->ptr<float>(0);
+			const size_t sstep = src[k]->step / sizeof(float);
+			float* D = dst[k]->ptr<float>(y);
+
+			if (!rowInside) {
+				for (int x = 0; x < DW; x++) {
+					D[x] = linearBorderPixel(S0, sstep, W, H, x + ox, sy, w);
+				}
+				continue;
+			}
+
+			for (int x = 0; x < xLo; x++) {
+				D[x] = linearBorderPixel(S0, sstep, W, H, x + ox, sy, w);
+			}
+
+			// The sum in the order remapBilinear() takes it: S[0]*w[0] + S[1]*w[1] + S[sstep]*w[2] + S[sstep+1]*w[3].
+			const float* r0 = S0 + (size_t)sy * sstep;
+			const float* r1 = r0 + sstep;
+			const __m128 w0 = _mm_set1_ps(w[0]);
+			const __m128 w1 = _mm_set1_ps(w[1]);
+			const __m128 w2 = _mm_set1_ps(w[2]);
+			const __m128 w3 = _mm_set1_ps(w[3]);
+			int x = xLo;
+			for (; x + 4 <= xHi; x += 4) {
+				const int sx = x + ox;
+				__m128 sum = _mm_add_ps(_mm_mul_ps(_mm_loadu_ps(r0 + sx), w0), _mm_mul_ps(_mm_loadu_ps(r0 + sx + 1), w1));
+				sum = _mm_add_ps(sum, _mm_mul_ps(_mm_loadu_ps(r1 + sx), w2));
+				sum = _mm_add_ps(sum, _mm_mul_ps(_mm_loadu_ps(r1 + sx + 1), w3));
+				_mm_storeu_ps(D + x, sum);
+			}
+			for (; x < xHi; x++) {
+				const int sx = x + ox;
+				D[x] = r0[sx] * w[0] + r0[sx + 1] * w[1] + r1[sx] * w[2] + r1[sx + 1] * w[3];
+			}
+
+			for (x = xHi; x < DW; x++) {
+				D[x] = linearBorderPixel(S0, sstep, W, H, x + ox, sy, w);
+			}
+		}
 	}
 	return true;
 }

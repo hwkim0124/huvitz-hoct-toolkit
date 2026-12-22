@@ -4,7 +4,9 @@
 #include "CppUtil2.h"
 #include "SigChain2.h"
 
+#include <atomic>
 #include <string>
+#include <utility>
 #include <vector>
 #include <boost/format.hpp>
 #include <fstream>
@@ -356,9 +358,9 @@ bool OctAngio::AngioData::alignRepeatedAmplitudes(int lines, int repeats, bool a
 	}
 
 	// The alignment is held back by memory traffic more than by computation: with one worker per logical
-	// processor the workers wait for each other. One per two logical processors, and at most 8, was the
+	// processor the workers wait for each other. One per two logical processors, and at most 3, was the
 	// fastest on an 8-core (16-thread) PC.
-	const unsigned int n_workers = std::min(8u, std::max(1u, std::thread::hardware_concurrency() / 2));
+	const unsigned int n_workers = std::min(3u, std::max(1u, std::thread::hardware_concurrency() / 2));
 	std::vector<std::vector<int>> tasks(n_workers);
 
 	for (int i = 0; i < lines; i++) {
@@ -409,40 +411,53 @@ bool OctAngio::AngioData::computeSequentialDisplacements(int lines, int repeats,
 		return false;
 	}
 
-	auto n_workers = std::thread::hardware_concurrency();
-	std::vector<std::vector<int>> tasks(n_workers);
-
-	for (int i = 1; i < lines; i++) {
-		int k = i % n_workers;
-		tasks[k].push_back(i);
-	}
-
 	trans_xlist = std::vector<float>(lines, 0.0f);
 	trans_ylist = std::vector<float>(lines, 0.0f);
 	ecc_list = std::vector<float>(lines, 0.0f);
 
+	// Like the alignment, the estimates are held back by memory traffic more than by computation: 3 workers were
+	// the fastest on an 8-core (16-thread) PC, and 2 or 4 were slower. Each worker takes runs of neighbouring
+	// lines, so that the smoothed image made of a line for its own estimate is the reference of the next line's.
+	const int run_lines = 8;
+	const unsigned int n_workers = std::min(3u, std::max(1u, std::thread::hardware_concurrency() / 2));
+	std::atomic<int> next_line(1);
+
 	std::vector<std::thread> workers;
 	for (unsigned int k = 0; k < n_workers; k++) {
-		if (tasks[k].size() > 0) {
-			workers.push_back(std::thread([tasks, k, &trans_xlist, &trans_ylist, &ecc_list, this]() {
-				auto& amplitudes = getImpl().amplitudes;
-				CvProcess cvProc;
+		workers.push_back(std::thread([lines, run_lines, &next_line, &trans_xlist, &trans_ylist, &ecc_list, this]() {
+			auto& amplitudes = getImpl().amplitudes;
+			CvProcess cvProc;
+			std::vector<std::pair<CvImage*, CvImage*>> pairs;
+			std::vector<int> pair_lines;
+			std::vector<float> xs, ys, eccs;
 
-				for (int i : tasks[k]) {
-					// One estimate per line: it compares the first repeats of two neighbouring lines, so 
+			for (;;) {
+				const int first = next_line.fetch_add(run_lines);
+				if (first >= lines) {
+					break;
+				}
+				const int last = std::min(lines, first + run_lines);
+
+				pairs.clear();
+				pair_lines.clear();
+				for (int i = first; i < last; i++) {
+					// One estimate per line: it compares the first repeats of two neighbouring lines, so
 					// running it again for every further repeat only reproduced the same values.
 					if (amplitudes[i].size() > 1) {
-						float tx, ty, ecc;
-						bool result = cvProc.computeTranslation(amplitudes[i - 1][0], amplitudes[i][0], tx, ty, ecc, 500, 1e-4);
-						if (result) {
-							trans_xlist[i] = tx;
-							trans_ylist[i] = ty;
-							ecc_list[i] = ecc;
-						}
+						pairs.push_back(std::make_pair(&amplitudes[i - 1][0], &amplitudes[i][0]));
+						pair_lines.push_back(i);
 					}
 				}
-				}));
-		}
+
+				// A pair that fails comes back as 0, the value its line already has.
+				cvProc.computeTranslations(pairs, xs, ys, eccs, 500, 1e-4);
+				for (size_t p = 0; p < pair_lines.size(); p++) {
+					trans_xlist[pair_lines[p]] = xs[p];
+					trans_ylist[pair_lines[p]] = ys[p];
+					ecc_list[pair_lines[p]] = eccs[p];
+				}
+			}
+		}));
 	}
 
 	std::for_each(workers.begin(), workers.end(), [](std::thread& t) {

@@ -13,11 +13,12 @@ using namespace std;
 
 namespace
 {
-	// Rows of an angio B-scan, from the top, that its axial shift is estimated on.
+	// Rows of an angio B-scan, from the top, that its axial shift, and its translation against the B-scan
+	// before it, are estimated on.
 	const int ANGIO_ALIGN_ROWS = 512;
 
-	// Buffers of the angio alignment, kept from image to image. A copy of a CvProcess starts with buffers of
-	// its own, so that two objects never write to the same ones.
+	// Buffers of the angio alignment and translations, kept from image to image. A copy of a CvProcess starts
+	// with buffers of its own, so that two objects never write to the same ones.
 	struct AngioAlignWork
 	{
 		CvAlign::EccWork ecc;
@@ -46,6 +47,8 @@ struct CvProcess::CvProcessImpl
 
 	bool setAngioReference(const cv::Mat& matRef);
 	bool alignAngioImage(int lineIdx, int imageIdx, const cv::Mat& matRef, CvImage& imgRegist, int numIters, double termEps, double ccLimit);
+	bool estimateTranslation(const cv::Mat& matRef, const cv::Mat& matSrc, bool referenceSmoothed, int numIters, double termEps,
+		float& transX, float& transY, double& cc, bool& imageSmoothed);
 };
 
 
@@ -265,37 +268,100 @@ bool CvProcess::CvProcessImpl::alignAngioImage(int lineIdx, int imageIdx, const 
 
 bool CppUtil::CvProcess::computeTranslation(CvImage& imgRefer, CvImage& imgImage, float& transX, float& transY, float& ecc, int numIters, double termEps, double ccLimit)
 {
-	Mat matWarp = Mat::eye(2, 3, CV_32F);
-	const int motionType = MOTION_TRANSLATION;
-
-	TermCriteria criteria(TermCriteria::COUNT + TermCriteria::EPS, numIters, termEps);
-
-	int w = imgRefer.getWidth();
-	int h = imgRefer.getHeight();
-	Rect roi(0, 0, w, 512);
-
-	Mat matRef = imgRefer.getCvMat();
-	Mat matSrc = imgImage.getCvMat();
-
 	transX = transY = ecc = 0.0f;
 
 	try {
-		double cc = findTransformECC(matRef(roi), matSrc(roi), matWarp, motionType, criteria);
-
-		if (cv::sum(matWarp != matWarp)[0] > 0) {
-			LogD() << "Transform failed as NaN!";
-			return false;
+		float tx = 0.0f, ty = 0.0f;
+		double cc = 0.0;
+		bool imageSmoothed = false;
+		if (getImpl().estimateTranslation(imgRefer.getCvMat(), imgImage.getCvMat(), false, numIters, termEps, tx, ty, cc, imageSmoothed)) {
+			transX = tx;
+			transY = ty;
+			ecc = (float)cc;
+			return true;
 		}
-
-		transX = matWarp.at<float>(0, 2);
-		transY = matWarp.at<float>(1, 2);
-		ecc = (float)cc;
-		return true;
 	}
 	catch (const std::exception& ex) {
 		LogD() << ex.what() << std::endl;
 	}
 	return false;
+}
+
+
+int CppUtil::CvProcess::computeTranslations(const std::vector<std::pair<CvImage*, CvImage*>>& pairs, std::vector<float>& transX, std::vector<float>& transY, std::vector<float>& ecc, int numIters, double termEps)
+{
+	transX.assign(pairs.size(), 0.0f);
+	transY.assign(pairs.size(), 0.0f);
+	ecc.assign(pairs.size(), 0.0f);
+
+	int success = 0;
+	const CvImage* smoothed = nullptr;	// the image whose smoothed rows the reference buffer holds
+
+	for (size_t k = 0; k < pairs.size(); k++) {
+		CvImage* imgRefer = pairs[k].first;
+		CvImage* imgImage = pairs[k].second;
+		const bool chained = (imgRefer != nullptr && imgRefer == smoothed);
+		smoothed = nullptr;
+		if (imgRefer == nullptr || imgImage == nullptr) {
+			continue;
+		}
+
+		try {
+			float tx = 0.0f, ty = 0.0f;
+			double cc = 0.0;
+			bool imageSmoothed = false;
+			if (getImpl().estimateTranslation(imgRefer->getCvMat(), imgImage->getCvMat(), chained, numIters, termEps, tx, ty, cc, imageSmoothed)) {
+				transX[k] = tx;
+				transY[k] = ty;
+				ecc[k] = (float)cc;
+				success++;
+			}
+			if (imageSmoothed) {
+				// The smoothed rows of the image become the smoothed reference, for a next pair that starts with it.
+				std::swap(getImpl().angio.reference, getImpl().angio.ecc.imageFloat);
+				smoothed = imgImage;
+			}
+		}
+		catch (const std::exception& ex) {
+			LogD() << ex.what() << std::endl;
+		}
+	}
+	return success;
+}
+
+
+bool CvProcess::CvProcessImpl::estimateTranslation(const cv::Mat & matRef, const cv::Mat & matSrc, bool referenceSmoothed, int numIters, double termEps,
+	float & transX, float & transY, double & cc, bool & imageSmoothed)
+{
+	// The value of cv::findTransformECC() with MOTION_TRANSLATION on the top rows of both images, bit for bit.
+	// With referenceSmoothed set, angio.reference already holds the smoothed top rows of matRef.
+	// imageSmoothed tells whether angio.ecc.imageFloat holds the smoothed top rows of matSrc afterwards, the same
+	// as CvAlign::smoothTemplate() makes them for matSrc as a reference.
+	imageSmoothed = false;
+
+	// The images cv::findTransformECC() accepts, with the rows the translation is estimated on.
+	if (matRef.rows < ANGIO_ALIGN_ROWS || matRef.cols < 1 || (matRef.type() != CV_8UC1 && matRef.type() != CV_32FC1) ||
+		matSrc.type() != matRef.type() || matSrc.rows < ANGIO_ALIGN_ROWS || matSrc.cols < matRef.cols) {
+		return false;
+	}
+
+	Rect roi(0, 0, matRef.cols, ANGIO_ALIGN_ROWS);
+	if (!referenceSmoothed) {
+		CvAlign::smoothTemplate(matRef(roi), angio.reference);
+	}
+
+	const bool converged = CvAlign::findTranslationECC(angio.reference, matSrc(roi), numIters, termEps, angio.ecc, transX, transY, cc);
+	imageSmoothed = (matSrc.cols == matRef.cols);
+
+	if (!converged) {
+		LogD() << "Translation not converged!";
+		return false;
+	}
+	if (transX != transX || transY != transY) {
+		LogD() << "Transform failed as NaN!";
+		return false;
+	}
+	return true;
 }
 
 

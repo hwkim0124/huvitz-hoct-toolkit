@@ -5,7 +5,7 @@
 
 namespace CppUtil
 {
-	// Axial alignment of repeated B-scans, used by CvProcess (not exported).
+	// Axial alignment of repeated B-scans and translations between B-scans, used by CvProcess (not exported).
 	// The functions give the same values, bit for bit, as the OpenCV 3.4.3 calls they stand in for. They are
 	// faster because they leave out work that cannot change the result and keep their work images.
 	namespace CvAlign
@@ -31,5 +31,11 @@ namespace CppUtil
 		// cv::warpAffine(INTER_CUBIC | WARP_INVERSE_MAP) with the matrix [1 0 0; 0 1 transY], followed by setting
 		// negative results to 0. Returns false, leaving dst alone, for images it does not handle (not CV_32FC1).
 		bool shiftRowsCubic(const cv::Mat& src, cv::Mat& dst, float transY);
+
+		// cv::warpAffine(INTER_LINEAR | WARP_INVERSE_MAP) with the matrix [1 0 transX; 0 1 transY] and a constant
+		// border of 0, for n source images of one size at once: src[k] is written to dst[k], which must have been
+		// allocated, all of one size. Returns false, leaving dst alone, for images or shifts it does not handle
+		// (not CV_32FC1, a source written to itself, a shift of 4096 pixels or more, or not a number).
+		bool shiftLinear(const cv::Mat* const* src, cv::Mat* const* dst, int n, float transX, float transY);
 	}
 }
