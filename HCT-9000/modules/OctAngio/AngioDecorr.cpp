@@ -3,6 +3,7 @@
 #include "AngioLayers.h"
 #include "AngioLayout.h"
 #include "AngioData.h"
+#include "AngioSignals.h"
 #include "CppUtil2.h"
 
 #include <ppl.h>
@@ -28,6 +29,210 @@ namespace
 	__declspec(noinline) float squareByPow(float x)
 	{
 		return std::pow(x, 2.0f);
+	}
+
+
+	// For each column of a B-scan, the largest axial average of avgSize rows, centered between the upper and lower 
+	// layer. Rows without avgSize rows around them, at the image border, do not count. 
+	// Neighbouring columns are done together: their values lie side by side in memory, and the compiler can add them 
+	// up several at a time. The rows are still added from the top, so that the sums are rounded in the same way.
+	void projectAxialAverages(const float* decorr, const float* differ, const int* uppers, const int* lowers, 
+								int points, int height, int avgSize, float* decorrMax, float* differMax)
+	{
+		constexpr int BLOCK_SIZE = 16;
+
+		for (int c = 0; c < points; c++) {
+			decorrMax[c] = 0.0f;
+			differMax[c] = 0.0f;
+		}
+		if (avgSize <= 0) {
+			return;
+		}
+
+		for (int start = 0; start < points; start += BLOCK_SIZE) {
+			const int size = min(BLOCK_SIZE, points - start);
+
+			int y1[BLOCK_SIZE], y2[BLOCK_SIZE];
+			int rowMin = height - 1;
+			int rowMax = 0;
+			for (int i = 0; i < size; i++) {
+				y1[i] = min(max(uppers[start + i], 0), height - 1);
+				y2[i] = min(max(lowers[start + i], 0), height - 1);
+				rowMin = min(rowMin, y1[i]);
+				rowMax = max(rowMax, y2[i]);
+			}
+
+			float dcMax[BLOCK_SIZE] = { 0.0f };
+			float dfMax[BLOCK_SIZE] = { 0.0f };
+
+			for (int r = rowMin; r <= rowMax; r++) {
+				const int w1 = max(r - avgSize / 2, 0);
+				const int w2 = min(r + avgSize / 2, height - 1);
+				if ((w2 - w1 + 1) != avgSize) {
+					continue;
+				}
+
+				float dcSum[BLOCK_SIZE] = { 0.0f };
+				float dfSum[BLOCK_SIZE] = { 0.0f };
+
+				for (int t = w1; t <= w2; t++) {
+					const float* dc = decorr + t * points + start;
+					const float* df = differ + t * points + start;
+
+					if (size == BLOCK_SIZE) {
+						// Fixed counts, for the compiler.
+						for (int i = 0; i < BLOCK_SIZE; i++) {
+							dcSum[i] += dc[i];
+						}
+						for (int i = 0; i < BLOCK_SIZE; i++) {
+							dfSum[i] += df[i];
+						}
+					}
+					else {
+						for (int i = 0; i < size; i++) {
+							dcSum[i] += dc[i];
+							dfSum[i] += df[i];
+						}
+					}
+				}
+
+				for (int i = 0; i < size; i++) {
+					if (r >= y1[i] && r <= y2[i]) {
+						dcMax[i] = max(dcSum[i], dcMax[i]);
+						dfMax[i] = max(dfSum[i], dfMax[i]);
+					}
+				}
+			}
+
+			// The largest sum has the largest average.
+			for (int i = 0; i < size; i++) {
+				decorrMax[start + i] = dcMax[i] / avgSize;
+				differMax[start + i] = dfMax[i] / avgSize;
+			}
+		}
+	}
+
+
+	// The columns of a B-scan within a slab, and the ratios that reduce some of their rows.
+	struct SlabColumns
+	{
+		vector<int> uppers;			// First and last row of the slab, inside the image. 
+		vector<int> lowers;
+		vector<int> shadeRows;		// From this row on, values are multiplied by shadeRatios.
+		vector<float> shadeRatios;
+		vector<int> foveaRows;		// Down to this row, values are multiplied by foveaRatios.
+		vector<float> foveaRatios;
+	};
+
+
+	// For each column of a B-scan, the largest axial average of avgSize rows in the slab, and the row it was found in 
+	// (the lowest one if there are several, -1 if none). Unlike in projectAxialAverages(), the rows outside the slab are 
+	// left out of an average, so that it has fewer rows near the upper and lower layer.
+	// If decorrList is given, it gets all decorrelation averages, those of column c starting at listStarts[c].
+	void projectSlabAverages(const float* decorr, const float* differ, const SlabColumns& slab, int points, int height, 
+								int avgSize, float* decorrMax, float* differMax, int* maxRows, 
+								float* decorrList, const int* listStarts)
+	{
+		constexpr int BLOCK_SIZE = 16;
+		const int half = max(avgSize / 2, 0);
+
+		vector<float> decorrRows((height + half * 2) * BLOCK_SIZE);
+		vector<float> differRows((height + half * 2) * BLOCK_SIZE);
+
+		for (int start = 0; start < points; start += BLOCK_SIZE) {
+			const int size = min(BLOCK_SIZE, points - start);
+			const int* y1 = &slab.uppers[start];
+			const int* y2 = &slab.lowers[start];
+
+			int rowMin = height;
+			int rowMax = -1;
+			for (int i = 0; i < size; i++) {
+				if (y1[i] <= y2[i]) {
+					rowMin = min(rowMin, y1[i]);
+					rowMax = max(rowMax, y2[i]);
+				}
+			}
+
+			// Copy the slab of these columns, with zeros outside the range of each column and half a window of zeros 
+			// above and below. So the same rows can be added for all columns: the zeros do not change the sums. 
+			const int rows = max(rowMax - rowMin + 1, 0);
+			std::fill_n(decorrRows.begin(), (rows + half * 2) * BLOCK_SIZE, 0.0f);
+			std::fill_n(differRows.begin(), (rows + half * 2) * BLOCK_SIZE, 0.0f);
+
+			for (int r = rowMin; r <= rowMax; r++) {
+				const float* dcFrom = decorr + r * points + start;
+				const float* dfFrom = differ + r * points + start;
+				float* dcTo = &decorrRows[(r - rowMin + half) * BLOCK_SIZE];
+				float* dfTo = &differRows[(r - rowMin + half) * BLOCK_SIZE];
+
+				for (int i = 0; i < size; i++) {
+					if (r >= y1[i] && r <= y2[i]) {
+						dcTo[i] = dcFrom[i];
+						dfTo[i] = dfFrom[i];
+					}
+				}
+			}
+
+			float dcMax[BLOCK_SIZE] = { 0.0f };
+			float dfMax[BLOCK_SIZE] = { 0.0f };
+			int dcRow[BLOCK_SIZE];
+			std::fill_n(dcRow, BLOCK_SIZE, -1);
+
+			for (int r = rowMin; r <= rowMax; r++) {
+				float dcSum[BLOCK_SIZE] = { 0.0f };
+				float dfSum[BLOCK_SIZE] = { 0.0f };
+
+				// Added from the top, so that the sums are rounded in the same way as column by column. 
+				const float* dc = &decorrRows[(r - rowMin) * BLOCK_SIZE];
+				const float* df = &differRows[(r - rowMin) * BLOCK_SIZE];
+				for (int t = 0; t <= half * 2; t++) {
+					for (int i = 0; i < BLOCK_SIZE; i++) {
+						dcSum[i] += dc[i];
+					}
+					for (int i = 0; i < BLOCK_SIZE; i++) {
+						dfSum[i] += df[i];
+					}
+					dc += BLOCK_SIZE;
+					df += BLOCK_SIZE;
+				}
+
+				for (int i = 0; i < size; i++) {
+					if (r < y1[i] || r > y2[i]) {
+						continue;
+					}
+
+					const int c = start + i;
+					const int count = min(r + half, y2[i]) - max(r - half, y1[i]) + 1;
+					float dcval = dcSum[i] / count;
+					float dfval = dfSum[i] / count;
+
+					if (r >= slab.shadeRows[c]) {
+						dcval = dcval * slab.shadeRatios[c];
+						dfval = dfval * slab.shadeRatios[c];
+					}
+					if (r <= slab.foveaRows[c]) {
+						dcval = dcval * slab.foveaRatios[c];
+						dfval = dfval * slab.foveaRatios[c];
+					}
+
+					if (dcMax[i] <= dcval) {
+						dcRow[i] = r;
+					}
+					dcMax[i] = max(dcval, dcMax[i]);
+					dfMax[i] = max(dfval, dfMax[i]);
+
+					if (decorrList != nullptr) {
+						decorrList[listStarts[c] + r - y1[i]] = dcval;
+					}
+				}
+			}
+
+			for (int i = 0; i < size; i++) {
+				decorrMax[start + i] = dcMax[i];
+				differMax[start + i] = dfMax[i];
+				maxRows[start + i] = dcRow[i];
+			}
+		}
 	}
 }
 
@@ -259,10 +464,14 @@ auto OctAngio::AngioDecorr::calculateSignals(const AngioLayout& layout, const An
 	const auto height = data.getAmplitudes()[0][0].getHeight();
 	const auto macular = layout.isMacularScan();
 
-	// Every pixel gets exactly the values it got before: the same sums, the same std::pow results for the 
-	// same inputs and the same order of repeat pairs. Only the work shared between the pairs (the axial 
-	// average and the square of each repeat) is now done once per repeat instead of once per pair, and 
-	// the images are walked row by row and written in place.
+	// The intensities are only read for the statistics, which are not made in user mode. 
+	const auto useIntens = !GlobalSettings::isUserModeSettings();
+
+	// The rows are calculated with AVX2 where the processor has it. The code for a single pixel below defines the 
+	// signals: it does the pixels that the AVX2 code is not certain of, and all of them without AVX2. Both ways give 
+	// the same values, bit for bit.
+	const auto useVector = checkHardwareSupport(CV_CPU_AVX2) && checkHardwareSupport(CV_CPU_FMA3);
+
 	concurrency::parallel_for(0, lines, [&](int line_idx)
 	{
 		const auto& images = data.getAmplitudes()[line_idx];
@@ -293,9 +502,13 @@ auto OctAngio::AngioDecorr::calculateSignals(const AngioLayout& layout, const An
 			bits[i] = (const float*)images[i].getBitsData();
 		}
 
-		Mat decorrs = Mat::zeros(height, width, CV_32FC1);
-		Mat differs = Mat::zeros(height, width, CV_32FC1);
-		Mat intenss = Mat::zeros(height, width, CV_32FC1);
+		// Not initialized: every row is written once below, with 0 outside the layers.
+		Mat decorrs(height, width, CV_32FC1);
+		Mat differs(height, width, CV_32FC1);
+		Mat intenss;
+		if (useIntens) {
+			intenss.create(height, width, CV_32FC1);
+		}
 
 		auto rowMin = height - 1;
 		auto rowMax = 0;
@@ -306,90 +519,130 @@ auto OctAngio::AngioDecorr::calculateSignals(const AngioLayout& layout, const An
 		rowMin = max(rowMin, 0);
 		rowMax = min(rowMax, height - 1);
 
-		for (auto r = rowMin; r <= rowMax; r++) {
-			auto p_deco = decorrs.ptr<float>(r);
-			auto p_diff = differs.ptr<float>(r);
-			auto p_ints = intenss.ptr<float>(r);
+		auto calculatePixel = [&](int r, int c)
+		{
+			const auto ilm = ilmList[c];
+			const auto nfl = nflList[c];
+			const auto opl = oplList[c];
+			const auto ios = iosList[c];
 
-			for (auto c = 0; c < width; c++) {
-				if (r < uppers[c] || r > lowers[c]) {
-					continue;
+			auto y1 = r + (r < ios ? avgOffsetInn * -1 : avgOffsetOut * -1);
+			auto y2 = r + (r < ios ? avgOffsetInn * +1 : avgOffsetOut * +1);
+
+			y1 = max(y1, 0);
+			y2 = min(y2, height - 1);
+
+			auto thresh = athresh * (r < ios ? threshRatioInn : threshRatioOut);
+
+			// Axial average of each repeat.
+			bool isOver = false;
+			for (auto i = 0; i < count; i++) {
+				float a = 0.0f;
+				int n = 0;
+				for (int y = y1; y <= y2; y++) {
+					a += bits[i][y * width + c];
+					n += 1;
 				}
+				a /= n;
+				amps[i] = a;
+				isOver = (isOver || a >= thresh);
+			}
 
-				const auto ilm = ilmList[c];
-				const auto nfl = nflList[c];
-				const auto opl = oplList[c];
-				const auto ios = iosList[c];
-
-				auto y1 = r + (r < ios ? avgOffsetInn * -1 : avgOffsetOut * -1);
-				auto y2 = r + (r < ios ? avgOffsetInn * +1 : avgOffsetOut * +1);
-
-				y1 = max(y1, 0);
-				y2 = min(y2, height - 1);
-
-				auto thresh = athresh * (r < ios ? threshRatioInn : threshRatioOut);
-
-				// Axial average of each repeat.
-				bool isOver = false;
+			// With one repeat over the threshold, every repeat is in a pair that passes it.
+			if (isOver) {
 				for (auto i = 0; i < count; i++) {
-					float a = 0.0f;
-					int n = 0;
-					for (int y = y1; y <= y2; y++) {
-						a += bits[i][y * width + c];
-						n += 1;
-					}
-					a /= n;
-					amps[i] = a;
-					isOver = (isOver || a >= thresh);
+					sqrs[i] = squareByPow(amps[i]);
+				}
+			}
+
+			bool isAvascular = false;
+			auto supp = 0.0f;
+			if (macular) {
+				const auto AVASCULAR_HEIGHT = 7;
+				if (r <= min(nfl + AVASCULAR_HEIGHT, opl)) {
+					auto dmax = (float)((nfl + AVASCULAR_HEIGHT) - ilm);
+					auto dist = (float)(r - ilm);
+					supp = (dmax > 0 ? (1.0f - (dist / dmax)) : 0.0f);
+					isAvascular = true;
+				}
+			}
+
+			auto diffMax = 0.0f;
+			auto decoMax = 0.0f;
+			auto intsMax = 0.0f;
+
+			for (const auto& pair : list) {
+				const auto a1 = amps[pair.first];
+				const auto a2 = amps[pair.second];
+
+				auto diff = 0.0f;
+				auto deco = 0.0f;
+				auto ints = (a1 + a2) / 2;
+
+				if ((a1 >= thresh || a2 >= thresh)) {
+					deco = (squareByPow(a1 - a2) / (sqrs[pair.first] + sqrs[pair.second]));
+					diff = fabs(a1 - a2);
+				}
+				if (isAvascular) {
+					diff = deco * diff * supp;
 				}
 
-				// With one repeat over the threshold, every repeat is in a pair that passes it.
-				if (isOver) {
-					for (auto i = 0; i < count; i++) {
-						sqrs[i] = squareByPow(amps[i]);
+				diffMax = max(diffMax, diff);
+				decoMax = max(decoMax, deco);
+				intsMax = max(intsMax, ints);
+			}
+
+			differs.ptr<float>(r)[c] = diffMax;
+			decorrs.ptr<float>(r)[c] = decoMax;
+			if (useIntens) {
+				intenss.ptr<float>(r)[c] = intsMax;
+			}
+		};
+
+		AngioSignals::LineData signals;
+		signals.width = width;
+		signals.height = height;
+		signals.repeats = count;
+		signals.amplitudes = bits.data();
+		signals.uppers = uppers.data();
+		signals.lowers = lowers.data();
+		signals.ilms = ilmList.data();
+		signals.nfls = nflList.data();
+		signals.opls = oplList.data();
+		signals.ioss = iosList.data();
+		signals.avgOffsetInn = avgOffsetInn;
+		signals.avgOffsetOut = avgOffsetOut;
+		signals.thresholdInn = athresh * threshRatioInn;
+		signals.thresholdOut = athresh * threshRatioOut;
+		signals.macular = macular;
+		signals.decorrs = decorrs.ptr<float>(0);
+		signals.differs = differs.ptr<float>(0);
+		signals.intenss = (useIntens ? intenss.ptr<float>(0) : nullptr);
+
+		vector<int> unsure(width + 1);
+
+		for (auto r = 0; r < height; r++) {
+			const auto inLayers = (r >= rowMin && r <= rowMax);
+
+			if (inLayers && useVector && count <= AngioSignals::REPEATS_MAX) {
+				const auto unsures = AngioSignals::calculateRow(signals, r, unsure.data());
+				for (auto i = 0; i < unsures; i++) {
+					calculatePixel(r, unsure[i]);
+				}
+				continue;
+			}
+
+			memset(decorrs.ptr<float>(r), 0, width * sizeof(float));
+			memset(differs.ptr<float>(r), 0, width * sizeof(float));
+			if (useIntens) {
+				memset(intenss.ptr<float>(r), 0, width * sizeof(float));
+			}
+			if (inLayers) {
+				for (auto c = 0; c < width; c++) {
+					if (r >= uppers[c] && r <= lowers[c]) {
+						calculatePixel(r, c);
 					}
 				}
-
-				bool isAvascular = false;
-				auto supp = 0.0f;
-				if (macular) {
-					const auto AVASCULAR_HEIGHT = 7;
-					if (r <= min(nfl + AVASCULAR_HEIGHT, opl)) {
-						auto dmax = (float)((nfl + AVASCULAR_HEIGHT) - ilm);
-						auto dist = (float)(r - ilm);
-						supp = (dmax > 0 ? (1.0f - (dist / dmax)) : 0.0f);
-						isAvascular = true;
-					}
-				}
-
-				auto diffMax = 0.0f;
-				auto decoMax = 0.0f;
-				auto intsMax = 0.0f;
-
-				for (const auto& pair : list) {
-					const auto a1 = amps[pair.first];
-					const auto a2 = amps[pair.second];
-
-					auto diff = 0.0f;
-					auto deco = 0.0f;
-					auto ints = (a1 + a2) / 2;
-
-					if ((a1 >= thresh || a2 >= thresh)) {
-						deco = (squareByPow(a1 - a2) / (sqrs[pair.first] + sqrs[pair.second]));
-						diff = fabs(a1 - a2);
-					}
-					if (isAvascular) {
-						diff = deco * diff * supp;
-					}
-
-					diffMax = max(diffMax, diff);
-					decoMax = max(decoMax, deco);
-					intsMax = max(intsMax, ints);
-				}
-
-				p_diff[c] = diffMax;
-				p_deco[c] = decoMax;
-				p_ints[c] = intsMax;
 			}
 		}
 
@@ -417,87 +670,31 @@ auto OctAngio::AngioDecorr::updateProjectionMask(const AngioLayout & layout, con
 
 	LogD() << "Updating projection masks, lines: " << lines << ", points: " << points << ", vertical: " << vertical << ", outerFlow: " << outerFlow << ", avgSize: " << avgSize;
 
-	auto n_workers = std::thread::hardware_concurrency();
-	std::vector<std::vector<int>> tasks(n_workers);
-
-	for (int i = 0; i < lines; i++) {
-		int k = i % n_workers;
-		tasks[k].push_back(i);
-	}
-
-	std::vector<std::thread> workers;
-	for (unsigned int k = 0; k < n_workers; k++) {
-		if (tasks[k].size() > 0) {
-			workers.push_back(std::thread([tasks, k, vertical, outerFlow, &layout, &uppers, &lowers, &avgSize, this]()
-			{
-				auto lines = layout.numberOfLines();
-				auto points = layout.numberOfPoints();
-				auto height = DECORR_IMAGE_HEIGHT;
-
-				for (auto line_idx : tasks[k]) {
-					const auto &cImage = getImpl().decorrelations[line_idx];
-					const auto &dImage = getImpl().differentials[line_idx];
-
-					const float* decorr = (const float*)cImage.getBitsData();
-					const float* differ = (const float*)dImage.getBitsData();
-
-					if (uppers.size() < line_idx && lowers.size() < line_idx) {
-						continue;
-					}
-
-					const auto& layer1 = uppers[line_idx];
-					const auto& layer2 = lowers[line_idx];
-					if (layer1.size() != points || layer2.size() != points) {
-						continue;
-					}
-
-					for (auto c = 0; c < points; c++) {
-						auto index = (vertical ? (c * lines + line_idx) : (line_idx * points + c));
-
-						auto dcMax = 0.0f;
-						auto dfMax = 0.0f;
-						auto dcSum = 0.0f;
-						auto dfSum = 0.0f;
-
-						auto y1 = layer1[c];
-						auto y2 = layer2[c];
-						y1 = min(max(y1, 0), height - 1);
-						y2 = min(max(y2, 0), height - 1);
-
-						for (auto r = y1; r <= y2; r++) {
-							auto w1 = r - avgSize / 2;
-							auto w2 = r + avgSize / 2;
-							w1 = max(w1, 0);
-							w2 = min(w2, height - 1);
-
-							auto dcsum = 0.0f;
-							auto dfsum = 0.0f;
-							auto dcval = 0.0f;
-							auto dfval = 0.0f;
-							auto count = 0;
-							for (auto t = w1; t <= w2; t++) {
-								auto idx2 = t * points + c;
-								auto dc = decorr[idx2];
-								auto df = differ[idx2];
-								dcsum += dc;
-								dfsum += df;
-								count += 1;
-							}
-							dcval = (count == avgSize ? dcsum / count : 0.0f);
-							dfval = (count == avgSize ? dfsum / count : 0.0f);
-							dcMax = max(dcval, dcMax);
-							dfMax = max(dfval, dfMax);
-						}
-						getImpl().decorrProjection[index] = dcMax;
-						getImpl().differProjection[index] = dfMax;
-					}
-				}
-			}));
+	concurrency::parallel_for(0, lines, [&](int line_idx)
+	{
+		if (line_idx >= (int)uppers.size() || line_idx >= (int)lowers.size()) {
+			return;
 		}
-	}
 
-	std::for_each(workers.begin(), workers.end(), [](std::thread& t) {
-		t.join();
+		const auto& layer1 = uppers[line_idx];
+		const auto& layer2 = lowers[line_idx];
+		if (layer1.size() != points || layer2.size() != points) {
+			return;
+		}
+
+		const float* decorr = (const float*)getImpl().decorrelations[line_idx].getBitsData();
+		const float* differ = (const float*)getImpl().differentials[line_idx].getBitsData();
+
+		vector<float> decorrMax(points);
+		vector<float> differMax(points);
+		projectAxialAverages(decorr, differ, layer1.data(), layer2.data(), points, DECORR_IMAGE_HEIGHT, avgSize, 
+							decorrMax.data(), differMax.data());
+
+		for (auto c = 0; c < points; c++) {
+			auto index = (vertical ? (c * lines + line_idx) : (line_idx * points + c));
+			getImpl().decorrProjection[index] = decorrMax[c];
+			getImpl().differProjection[index] = differMax[c];
+		}
 	});
 
 	if (!GlobalSettings::isUserModeSettings()) 
@@ -551,10 +748,6 @@ auto OctAngio::AngioDecorr::updateProjectionProfiles(const AngioLayout & layout,
 	// Retian region in where signals calculated. 
 	LayerArrays slabs1 = layers.getUpperLayersOfSlab();
 	LayerArrays slabs2 = layers.getLowerLayersOfSlab();
-
-	// OPL ~ (RPE + 25)
-	LayerArrays nones1 = layers.getUpperLayersOfNonVascular();
-	LayerArrays nones2 = layers.getLowerLayersOfNonVascular();
 
 	// OPL ~ (BRM + 9)
 	LayerArrays shade1 = layers.getUpperLayersOfShadowed2();
@@ -610,186 +803,125 @@ auto OctAngio::AngioDecorr::updateProjectionProfiles(const AngioLayout & layout,
 	auto avgSize = (outerFlow ? avgOffsetOut : avgOffsetInn);
 	LogD() << "Updating projection profiles, lines: " << lines << ", points: " << points << ", vertical: " << vertical << ", outFlow: " << outerFlow << ", projMask: " << projMask << ", avgSize: " << avgSize;
 
-	auto n_workers = std::thread::hardware_concurrency();
-	std::vector<std::vector<int>> tasks(n_workers);
+	const auto height = DECORR_IMAGE_HEIGHT;
+	const auto pixelSizeX = layout.getPixelSizeX();
+	const auto pixelSizeY = layout.getPixelSizeY();
 
-	for (int i = 0; i < lines; i++) {
-		int k = i % n_workers;
-		tasks[k].push_back(i);
-	}
+	concurrency::parallel_for(0, lines, [&](int line_idx)
+	{
+		const float* decorr = (const float*)getImpl().decorrelations[line_idx].getBitsData();
+		const float* differ = (const float*)getImpl().differentials[line_idx].getBitsData();
 
-	std::vector<std::thread> workers;
-	for (unsigned int k = 0; k < n_workers; k++) {
-		if (tasks[k].size() > 0) {
-			workers.push_back(std::thread([tasks, k, calcStats, vertical, outerFlow, projMask, &layout, &layers,
-				&slabs1, &slabs2, &nones1, &nones2, &shade1, &shade2, &vascs1, &vascs2,
-				isFovea, fovea_cx, fovea_cy, &nfls, &opls,
-				maskDecorr, maskDiffer, avgSize, maskWeight, modelEye, maskMean, this]()
-				{
-					auto lines = layout.numberOfLines();
-					auto points = layout.numberOfPoints();
-					auto height = DECORR_IMAGE_HEIGHT;
-					auto angio_w = layout.getWidth();
-					auto angio_h = layout.getHeight();
+		const auto& uppers = slabs1[line_idx];
+		const auto& lowers = slabs2[line_idx];
 
-					for (auto line_idx : tasks[k]) {
-						const auto& cImage = getImpl().decorrelations[line_idx];
-						const auto& dImage = getImpl().differentials[line_idx];
+		bool useTailMask = false;
+		if (vascs1.size() > line_idx && vascs1[line_idx].size() == points &&
+			vascs2.size() > line_idx && vascs2[line_idx].size() == points) {
+			useTailMask = true;
+		}
 
-						const float* decorr = (const float*)cImage.getBitsData();
-						const float* differ = (const float*)dImage.getBitsData();
-						const float* intens = nullptr;
+		bool fromBase = false;
+		if (shade1.size() > line_idx && shade1[line_idx].size() == points &&
+			shade2.size() > line_idx && shade2[line_idx].size() == points) {
+			fromBase = true;
+		}
 
-						if (calcStats) {
-							const auto& tImage = getImpl().intensities[line_idx];
-							intens = (const float*)tImage.getBitsData();
-						}
+		SlabColumns slab;
+		slab.uppers.resize(points);
+		slab.lowers.resize(points);
+		slab.shadeRows.assign(points, height);
+		slab.shadeRatios.assign(points, 1.0f);
+		slab.foveaRows.assign(points, -1);
+		slab.foveaRatios.assign(points, 1.0f);
 
-						const auto& uppers = slabs1[line_idx];
-						const auto& lowers = slabs2[line_idx];
+		// Where the values of each column start in the lists for the statistics.
+		vector<int> listStarts(points);
+		auto listSize = 0;
 
-						bool useTailMask = false;
-						if (vascs1.size() > line_idx && vascs1[line_idx].size() == points &&
-							vascs2.size() > line_idx && vascs2[line_idx].size() == points) {
-							useTailMask = true;
-						}
+		// The vector version of log10 could round differently, and so change the angiogram.
+#pragma loop(no_vector)
+		for (auto c = 0; c < points; c++) {
+			slab.uppers[c] = min(max(uppers[c], 0), height - 1);
+			slab.lowers[c] = min(max(lowers[c], 0), height - 1);
 
-						bool fromBase = false;
-						if (shade1.size() > line_idx && shade1[line_idx].size() == points &&
-							shade2.size() > line_idx && shade2[line_idx].size() == points) {
-							fromBase = true;
-						}
+			listStarts[c] = listSize;
+			listSize += max(slab.lowers[c] - slab.uppers[c] + 1, 0);
 
-						for (auto c = 0; c < points; c++) {
-							auto index = (vertical ? (c * lines + line_idx) : (line_idx * points + c));
-							auto x = index % angio_w;
-							auto y = index / angio_w;
+			// Projection artifact removal.
+			if (useTailMask && projMask && fromBase) {
+				auto index = (vertical ? (c * lines + line_idx) : (line_idx * points + c));
+				auto coeff = max(maskDecorr[index], maskMean);
+				if (coeff > 0.001f) { // ANGIO_PROJ_MASK_VALUE_MIN) {
+					auto ratio = (1.0f - log10(10.0f * coeff + 0.001f)); // *maskWeight); // *0.25f;
+					slab.shadeRows[c] = shade1[line_idx][c];
+					slab.shadeRatios[c] = min(max(ratio, 0.0f), 1.0f);
+				}
+			}
 
-							auto dcMax = 0.0f, dcSum = 0.0f, dcAvg = 0.0f;
-							auto dfMax = 0.0f, dfSum = 0.0f, dfAvg = 0.0f;
-							auto itMax = 0.0f;
-							auto depth = 0;
-							auto offset = 0.0f;
-							auto halfSize = avgSize / 2;
+			// Foveal avascular zone.
+			if (isFovea) {
+				const auto AVASCULAR_HEIGHT = 7;
+				const auto FOVEA_CENTER_RADIUS = 0.45f;
 
-							auto y1 = uppers[c];
-							auto y2 = lowers[c];
-							y1 = min(max(y1, 0), height - 1);
-							y2 = min(max(y2, 0), height - 1);
+				auto x_dist = abs(c - fovea_cx) * pixelSizeX;
+				auto y_dist = abs(line_idx - fovea_cy) * pixelSizeY;
+				auto dist = sqrt((x_dist * x_dist) + (y_dist * y_dist));
+				if (dist < FOVEA_CENTER_RADIUS) {
+					slab.foveaRows[c] = min(nfls[line_idx][c] + AVASCULAR_HEIGHT, opls[line_idx][c]);
+					slab.foveaRatios[c] = dist * dist * 5.0f;
+				}
+			}
+		}
 
-							for (auto r = y1; r <= y2; r++) {
-								auto w1 = r - avgSize / 2;
-								auto w2 = r + avgSize / 2;
-								w1 = max(w1, y1); // 0);
-								w2 = min(w2, y2); // height - 1);
+		float* decorrList = nullptr;
+		if (calcStats) {
+			getImpl().bscanDecorrLists[line_idx].resize(listSize);
+			decorrList = getImpl().bscanDecorrLists[line_idx].data();
+		}
 
-								auto dcsum = 0.0f;
-								auto dfsum = 0.0f;
-								auto dcval = 0.0f;
-								auto dfval = 0.0f;
-								auto count = 0;
-								for (auto t = w1; t <= w2; t++) {
-									auto idx2 = t * points + c;
-									dcsum += decorr[idx2];
-									dfsum += differ[idx2];
-									count += 1;
-								}
-								dcval = dcsum / count;
-								dfval = dfsum / count;
+		vector<float> decorrMax(points);
+		vector<float> differMax(points);
+		vector<int> maxRows(points);
+		projectSlabAverages(decorr, differ, slab, points, height, avgSize, 
+							decorrMax.data(), differMax.data(), maxRows.data(), decorrList, listStarts.data());
 
-								if (useTailMask) {
-									if (projMask && fromBase) {
-										auto nones_y1 = nones1[line_idx][c];
-										auto nones_y2 = nones2[line_idx][c];
-										auto shade_y1 = shade1[line_idx][c];
-										auto shade_y2 = shade2[line_idx][c];
+		for (auto c = 0; c < points; c++) {
+			auto index = (vertical ? (c * lines + line_idx) : (line_idx * points + c));
+			getImpl().decorrProjection[index] = decorrMax[c];
+			getImpl().differProjection[index] = differMax[c];
+			getImpl().decorrProjectionMax[index] = decorrMax[c];
 
-										if (r >= shade_y1) { // }&& r <= shade_y2) {
-											auto coeff = max(maskDecorr[index], maskMean);
-											if (coeff > 0.001f) { // ANGIO_PROJ_MASK_VALUE_MIN) {
-												auto ratio = (1.0f - log10(10.0f * coeff + 0.001f)); // *maskWeight); // *0.25f;
-												ratio = min(max(ratio, 0.0f), 1.0f);
-												dcval = dcval * ratio;
-												dfval = dfval * ratio;
-											}
-										}
-									}
-								}
-								else {
-									// Without PAR.
-								}
+			if (maxRows[c] >= 0) {
+				auto base = (fromBase ? shade2[line_idx][c] : lowers[c]);
+				getImpl().offsetProjection[index] = max((float)(base - maxRows[c]), 0.0f);
+			}
+		}
 
-								/*
-								if (modelEye) {
-									if (r <= nfl) {
-										auto decay = 0.65f;
-										auto depth = (nfl - r);
-										dcval = dcval * exp(-decay * depth);
-										dfval = dfval * exp(-decay * depth);
-									}
-								}
-								*/
-								if (isFovea) {
-									auto opl = opls[line_idx][c];
-									auto nfl = nfls[line_idx][c];
-									const auto AVASCULAR_HEIGHT = 7;
+		if (calcStats) {
+			// Without the intensities (signals calculated in user mode, or read from a file) their statistics are 0.
+			auto& intensList = getImpl().bscanIntensLists[line_idx];
+			intensList.assign(listSize, 0.0f);
 
-									if (r <= min(nfl + AVASCULAR_HEIGHT, opl)) {
-										auto pixelSizeX = layout.getPixelSizeX();
-										auto pixelSizeY = layout.getPixelSizeY();
-										auto x_dist = abs(c - fovea_cx) * pixelSizeX;
-										auto y_dist = abs(line_idx - fovea_cy) * pixelSizeY;
-										auto dist = sqrt((x_dist * x_dist) + (y_dist * y_dist));
-										const auto FOVEA_CENTER_RADIUS = 0.45f;
-										if (dist < FOVEA_CENTER_RADIUS) {
-											auto ratio = dist * dist * 5.0f;
-											dcval = dcval * ratio;
-											dfval = dfval * ratio;
-										}
-									}
-								}
-								
-								if (dcMax <= dcval) {
-									if (fromBase) {
-										offset = max((float)(shade2[line_idx][c] - r), 0.0f);
-									}
-									else {
-										offset = max((float)(lowers[c] - r), 0.0f);
-									}
-								}
-								dcMax = max(dcval, dcMax);
-								dfMax = max(dfval, dfMax);
-								dcSum += dcval; // dcsum;
-								dfSum += dfval; // dfsum;
-							
-								if (calcStats) {
-									auto idx2 = r * points + c;
-									auto it = intens[idx2];
-									if (itMax < it) {
-										itMax = it;
-									}
-									getImpl().bscanDecorrLists[line_idx].push_back(dcval);
-									getImpl().bscanIntensLists[line_idx].push_back(it);
-								}
-								depth += 1;
-							}
+			if (getImpl().intensities.size() > line_idx) {
+				const float* intens = (const float*)getImpl().intensities[line_idx].getBitsData();
+				vector<float> intensMax(points, 0.0f);
 
-							dcAvg = (depth > 0.0f ? (dcSum / depth) : 0.0f);
-							dfAvg = (depth > 0.0f ? (dfSum / depth) : 0.0f);
-
-							getImpl().decorrProjection[index] = dcMax; // dcSum;
-							getImpl().differProjection[index] = dfMax; // dfSum;
-							getImpl().decorrProjectionMax[index] = dcMax;
-							getImpl().intensProjection[index] = itMax;
-							getImpl().offsetProjection[index] = offset;
+				for (auto r = 0; intens != nullptr && r < height; r++) {
+					for (auto c = 0; c < points; c++) {
+						if (r >= slab.uppers[c] && r <= slab.lowers[c]) {
+							auto it = intens[r * points + c];
+							intensList[listStarts[c] + r - slab.uppers[c]] = it;
+							intensMax[c] = (intensMax[c] < it ? it : intensMax[c]);
 						}
 					}
-				}));
+				}
+				for (auto c = 0; c < points; c++) {
+					auto index = (vertical ? (c * lines + line_idx) : (line_idx * points + c));
+					getImpl().intensProjection[index] = intensMax[c];
+				}
+			}
 		}
-	}
-
-	std::for_each(workers.begin(), workers.end(), [](std::thread& t) {
-		t.join();
 	});
 
 	{

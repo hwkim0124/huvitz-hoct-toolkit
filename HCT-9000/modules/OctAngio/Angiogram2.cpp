@@ -513,22 +513,6 @@ bool OctAngio::Angiogram2::buildProjectionMasks(void)
 	Post().createProjectionMask(Layout(), Decorr2().decorrAngiogram(), Decorr2().decorrProjectionMask(), false);
 	Post().createProjectionMask(Layout(), Decorr2().differAngiogram(), Decorr2().differProjectionMask(), false);
 
-	// Projection mask for motion artifact removal. 
-	// Vasculature layer : NFL ~ OPL. Projection mask size is 11. 
-	auto uppersD = Layers().getUpperLayersOfVasculature2();
-	auto lowersD = Layers().getLowerLayersOfVasculature2();
-	outerFlow = false;
-	auto maskAvgOffs = avgOffsetProjectionMask();
-
-	if (!Decorr().updateProjectionMask(Layout(), uppersD, lowersD, outerFlow, maskAvgOffs)) {
-		return false;
-	}
-
-	Decorr3().decorrAngiogram() = vector<float>(deco_angio);
-	Decorr3().differAngiogram() = vector<float>(diff_angio);
-	Post().createProjectionMask(Layout(), Decorr3().decorrAngiogram(), Decorr3().decorrProjectionMask(), false);
-	Post().createProjectionMask(Layout(), Decorr3().differAngiogram(), Decorr3().differProjectionMask(), false);
-
 	auto diff_mean = std::accumulate(diff_angio.cbegin(), diff_angio.cend(), 0.0f) / diff_angio.size();
 	getImpl().isModelEye = (diff_mean <= ANGIO_MODEL_EYE_MEAN_MAX ? true : false);
 	LogD() << "Angio diff mean: " << diff_mean << ", model_eye: " << getImpl().isModelEye;
@@ -567,15 +551,19 @@ bool OctAngio::Angiogram2::buildProjectionMasks(void)
 	bool blank = false;
 	blank |= all_of(vessDiff.begin(), vessDiff.end(), [](float i) { return i <= 0; });
 	blank |= all_of(vessDeco.begin(), vessDeco.end(), [](float i) { return i <= 0; });
-	blank |= all_of(maskDeco.begin(), maskDeco.end(), [](float i) { return i <= 0; });
-	blank |= all_of(maskDiff.begin(), maskDiff.end(), [](float i) { return i <= 0; });
 		
 	if (!blank) {
 		Post().removeProjectionStripeNoise2(Layout(), vessDiff, vertical);
 		Post().removeProjectionStripeNoise2(Layout(), vessDeco, vertical);
-		Post().removeProjectionStripeNoise2(Layout(), maskDeco, vertical);
-		Post().removeProjectionStripeNoise2(Layout(), maskDiff, vertical);
+	}
 
+	// The mask for projection artifact removal is made from the same projection as the vessel mask (NFL ~ IPL + 15um), 
+	// so the work up to here is shared. A projection of its own (NFL ~ OPL, getUpperLayersOfVasculature2(), with 
+	// avgOffsetProjectionMask()) was calculated before, but never used. Using it would change the angiograms.
+	maskDiff = vessDiff;
+	maskDeco = vessDeco;
+
+	if (!blank) {
 		Motion().rotateVerticalScan(Layout(), true, vessDiff);
 		Motion().rotateVerticalScan(Layout(), true, vessDeco);
 
@@ -610,8 +598,15 @@ bool OctAngio::Angiogram2::buildProjectionMasks(void)
 		// Enhance vessels in mask. 
 		Post().performVesselProcessing(w, h, vessDiff);
 		Post().performVesselProcessing(w, h, vessDeco);
-		Post().performVesselProcessing(w, h, maskDiff);
-		Post().performVesselProcessing(w, h, maskDeco);
+		if (vertical) {
+			// Not rotated, unlike the vessel mask.
+			Post().performVesselProcessing(w, h, maskDiff);
+			Post().performVesselProcessing(w, h, maskDeco);
+		}
+		else {
+			maskDiff = vessDiff;
+			maskDeco = vessDeco;
+		}
 	}
 	else {
 		LogD() << "Blank mask for vascular structure";

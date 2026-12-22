@@ -214,6 +214,11 @@
     <ClCompile Include="AngioMotion.cpp" />
     <ClCompile Include="AngioParam.cpp" />
     <ClCompile Include="AngioPost.cpp" />
+    <ClCompile Include="AngioSignals.cpp">
+      <PrecompiledHeader>NotUsing</PrecompiledHeader>
+      <EnableEnhancedInstructionSet>AdvancedVectorExtensions2</EnableEnhancedInstructionSet>
+      <WholeProgramOptimization>false</WholeProgramOptimization>
+    </ClCompile>
     <ClCompile Include="OctAngio.cpp" />
     <ClCompile Include="stdafx.cpp">
       <PrecompiledHeader Condition="'$(Configuration)|$(Platform)'=='Debug|Win32'">Create</PrecompiledHeader>
@@ -237,6 +242,7 @@
     <ClInclude Include="AngioMotion.h" />
     <ClInclude Include="AngioParam.h" />
     <ClInclude Include="AngioPost.h" />
+    <ClInclude Include="AngioSignals.h" />
     <ClInclude Include="OctAngio.h" />
     <ClInclude Include="OctAngio2.h" />
     <ClInclude Include="OctAngioDef.h" />

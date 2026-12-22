@@ -36,6 +36,9 @@
     <ClCompile Include="AngioDecorr.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
+    <ClCompile Include="AngioSignals.cpp">
+      <Filter>Source Files</Filter>
+    </ClCompile>
     <ClCompile Include="AngioChart.cpp">
       <Filter>Source Files</Filter>
     </ClCompile>
@@ -96,6 +99,9 @@
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="AngioDecorr.h">
+      <Filter>Header Files</Filter>
+    </ClInclude>
+    <ClInclude Include="AngioSignals.h">
       <Filter>Header Files</Filter>
     </ClInclude>
     <ClInclude Include="AngioChart.h">
