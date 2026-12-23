@@ -91,7 +91,7 @@ bool OctSystem::Angiography::initiateAngiogram(const OctScanPattern & desc, bool
 	bool isDisc = desc.isDiscScan();
 
 	getAngiogram().resetLayout(lines, points, repeats, vertical);
-	getAngiogram().resetScanRange(desc.getScanRangeX(), desc.getScanRangeY(), isDisc);
+	getAngiogram().resetScanRange(desc.getScanRangeX(), desc.getScanRangeY(), 0.0f, 0.0f, isDisc);
 
 	if (!getAngiogram().loadDataBuffer()) {
 		return false;
@@ -132,7 +132,7 @@ bool OctSystem::Angiography::initiateAngiogramByDataFile(const OctScanPattern & 
 
 	getAngiogram().setImportPath(dirPath);
 	getAngiogram().resetLayout(lines, points, repeats, vertical);
-	getAngiogram().resetScanRange(desc.getScanRangeX(), desc.getScanRangeY(), isDisc);
+	getAngiogram().resetScanRange(desc.getScanRangeX(), desc.getScanRangeY(), 0.0f, 0.0f, isDisc);
 
 	if (!getAngiogram().loadDataFiles(dirPath, fileName)) {
 		return false;

@@ -375,7 +375,9 @@ bool OctAngio::AngioPost::removeProjectionStripeNoise2(const AngioLayout & layou
 	}
 
 	// Remove horizontal noise by zeroing out corresponding frequencies
-	const float kern_size = (width <= 256 ? 16.0f : (width <= 384 ? 24.0f : 32.0f));
+	// The stripes follow the scan lines, so the number of lines sets how much is removed.
+	const int lines = layout.numberOfLines();
+	const float kern_size = (lines <= 256 ? 16.0f : (lines <= 384 ? 24.0f : 32.0f));
 	int centerY = comp.rows / 2;
 	int centerX = comp.cols / 2;
 	int optimal_w = comp.cols;
@@ -411,14 +413,15 @@ bool OctAngio::AngioPost::removeProjectionStripeNoise2(const AngioLayout & layou
 		}
 	}
 
-	// Zero out area outside a circle. 
-	auto radius = (min(width, height) / 2.0f) * 0.85f;
+	// Zero out area outside an ellipse, which keeps the same share of both directions for any scan shape.
+	const float KEEP_RATIO = 0.85f;
+	const float radiusX = (width / 2.0f) * KEEP_RATIO;
+	const float radiusY = (height / 2.0f) * KEEP_RATIO;
 	for (int y = 0; y < optimal_h; y++) {
 		for (int x = 0; x < optimal_w; x++) {
-			auto dx = x - centerX;
-			auto dy = y - centerY;
-			auto dist = sqrt(dx*dx + dy*dy);
-			if (dist > radius) {
+			float dx = (x - centerX) / radiusX;
+			float dy = (y - centerY) / radiusY;
+			if ((dx * dx + dy * dy) > 1.0f) {
 				shifted.at<cv::Vec2f>(y, x) = cv::Vec2f(0.0f, 0.0f);
 			}
 		}
@@ -735,7 +738,7 @@ bool OctAngio::AngioPost::applyBiasFieldCorrection(const AngioLayout& layout, st
 	if (vertical) {
 		vector<float> cols_mean;
 		vector<float> cols_stde;
-		img_blur.reduceMeanStddev(1, cols_mean, cols_stde);
+		img_blur.reduceMeanStddev(0, cols_mean, cols_stde);
 
 		std::vector<float> sorted = cols_mean;
 		std::sort(sorted.begin(), sorted.end());

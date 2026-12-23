@@ -595,9 +595,9 @@ bool OctAngio::Angiogram2::buildProjectionMasks(void)
 		}
 		*/
 
-		// Enhance vessels in mask. 
-		Post().performVesselProcessing(w, h, vessDiff);
-		Post().performVesselProcessing(w, h, vessDeco);
+		// Enhance vessels in mask. The vessel mask is rotated: a row per line.
+		Post().performVesselProcessing(Layout().numberOfPoints(), Layout().numberOfLines(), vessDiff);
+		Post().performVesselProcessing(Layout().numberOfPoints(), Layout().numberOfLines(), vessDeco);
 		if (vertical) {
 			// Not rotated, unlike the vessel mask.
 			Post().performVesselProcessing(w, h, maskDiff);
@@ -742,8 +742,6 @@ bool OctAngio::Angiogram2::processProjectionImages2(void)
 						Motion().computeMotionShifts(Layout(), vessDiff);
 					}
 					if (Motion().isMotionShiftsAvailable(Layout())) {
-						Motion().rotateVerticalScan(Layout(), false, vessDiff);
-
 						Motion().rotateVerticalScan(Layout(), true, dcs);
 						Motion().rotateVerticalScan(Layout(), true, dfs);
 						Motion().applyMotionCorrection(Layout(), dcs);

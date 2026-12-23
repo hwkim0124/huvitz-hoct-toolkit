@@ -864,8 +864,9 @@ auto OctAngio::AngioDecorr::updateProjectionProfiles(const AngioLayout & layout,
 				const auto AVASCULAR_HEIGHT = 7;
 				const auto FOVEA_CENTER_RADIUS = 0.45f;
 
-				auto x_dist = abs(c - fovea_cx) * pixelSizeX;
-				auto y_dist = abs(line_idx - fovea_cy) * pixelSizeY;
+				// The fovea position is in image pixels: a vertical scan has a column per line.
+				auto x_dist = abs((vertical ? line_idx : c) - fovea_cx) * pixelSizeX;
+				auto y_dist = abs((vertical ? c : line_idx) - fovea_cy) * pixelSizeY;
 				auto dist = sqrt((x_dist * x_dist) + (y_dist * y_dist));
 				if (dist < FOVEA_CENTER_RADIUS) {
 					slab.foveaRows[c] = min(nfls[line_idx][c] + AVASCULAR_HEIGHT, opls[line_idx][c]);

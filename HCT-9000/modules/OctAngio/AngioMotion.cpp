@@ -151,8 +151,10 @@ bool OctAngio::AngioMotion::computeMotionShifts(const AngioLayout& layout, const
 		return false;
 	}
 
-	int w = layout.getWidth();
-	int h = layout.getHeight();
+	// The image of a vertical scan comes in rotated: a row per line, with its points in reverse order.
+	int w = layout.numberOfPoints();
+	int h = layout.numberOfLines();
+	const int sign = (layout.isVerticalScan() ? -1 : 1);
 	
 	auto shifts = vector<int>(xlist.size(), 0);
 	auto vmask = vector<float>(angio);
@@ -168,9 +170,9 @@ bool OctAngio::AngioMotion::computeMotionShifts(const AngioLayout& layout, const
 	const float NCC_DIFF = 0.01f;
 
 	for (int y = 1; y < (h-1); y++) {
-		int dist = (int)std::round(xlist[y]);
-		int dist_p = (int)std::round(xlist[y - 1]);
-		int dist_n = (int)std::round(xlist[y + 1]);
+		int dist = sign * (int)std::round(xlist[y]);
+		int dist_p = sign * (int)std::round(xlist[y - 1]);
+		int dist_n = sign * (int)std::round(xlist[y + 1]);
 		float ecc = clist[y];
 
 		if (y < VERT_MARGIN || y >= (h - VERT_MARGIN)) {
@@ -198,21 +200,7 @@ bool OctAngio::AngioMotion::computeMotionShifts(const AngioLayout& layout, const
 
 		auto prev = vector<float>(vmask.cbegin() + (y - 1) * w, vmask.cbegin() + y * w);
 		auto curr = vector<float>(vmask.cbegin() + y * w, vmask.cbegin() + (y + 1) * w);
-		/*
-		auto pre1 = vector<float>(vmask.cbegin() + (y - 1) * w, vmask.cbegin() + y * w);
-		auto pre2 = vector<float>(vmask.cbegin() + (y - 2) * w, vmask.cbegin() + (y - 1) * w);
-		auto pre3 = vector<float>(vmask.cbegin() + (y - 3) * w, vmask.cbegin() + (y - 2) * w);
 		
-		auto cur1 = vector<float>(vmask.cbegin() + y * w, vmask.cbegin() + (y + 1) * w);
-		auto cur2 = vector<float>(vmask.cbegin() + (y + 1) * w, vmask.cbegin() + (y + 2) * w);
-		auto cur3 = vector<float>(vmask.cbegin() + (y + 2) * w, vmask.cbegin() + (y + 3) * w);
-
-		for (int s = 0; s < w; s++) {
-			prev[s] = (pre1[s] + pre2[s] + pre3[s]) / 3;
-			curr[s] = (cur1[s] + cur2[s] + cur3[s]) / 3;
-		}
-		*/
-
 		float ncc1_max = 0.0f;
 		float ncc2_max = 0.0f;
 		int dofs_max = 0;
@@ -255,12 +243,6 @@ bool OctAngio::AngioMotion::computeMotionShifts(const AngioLayout& layout, const
 			mat2 = Mat(1, (int)comp2.size(), CV_32F, comp2.data());
 			cv::matchTemplate(mat1, mat2, mat3, CV_TM_CCOEFF_NORMED);
 			float ncc2 = mat3.at<float>(0, 0);
-
-			/*
-			for (int s = 0; s < prev2.size(); s++) {
-				LogD() << s << " : " << prev2[s] << ", " << curr2[s] << ", " << comp2[s];
-			}
-			*/
 			LogD() << "\tMatch template at line: " << y << ", dist: " << dist << ", ecc: " << ecc << ", dofs: " << dofs << ", ncc1: " << ncc1 << ", ncc2 : " << ncc2;
 
 			if (ncc2_max < ncc2) {
@@ -290,7 +272,6 @@ bool OctAngio::AngioMotion::computeMotionShifts(const AngioLayout& layout, const
 			}
 		}
 	}
-
 	getImpl().motionShifts = shifts;
 	LogD() << "Motion shifts detected: " << count;
 	return true;
@@ -300,17 +281,20 @@ bool OctAngio::AngioMotion::computeMotionShifts(const AngioLayout& layout, const
 bool OctAngio::AngioMotion::applyMotionCorrection(const AngioLayout& layout, std::vector<float>& angio)
 {
 	auto motion = getImpl().motionShifts;
-	if (motion.empty() || motion.size() != layout.getHeight()) {
+	if (motion.empty() || motion.size() != layout.numberOfLines()) {
 		return false;
 	}
 
-	int w = layout.getWidth();
-	int h = layout.getHeight();
+	// Rotated for a vertical scan, as in computeMotionShifts().
+	int w = layout.numberOfPoints();
+	int h = layout.numberOfLines();
 
 	auto image = vector<float>(angio);
 	auto count = 0;
 
-	for (int y = h / 2; y >= 1; y--) {
+	// A shift is the step between line y - 1 and line y. Line h/2 - 1 stays in place: above it, the lines before
+	// a step are moved, and below it, the lines from the step on.
+	for (int y = h / 2 - 1; y >= 1; y--) {
 		if (motion[y] == 0) {
 			continue;
 		}
@@ -319,7 +303,7 @@ bool OctAngio::AngioMotion::applyMotionCorrection(const AngioLayout& layout, std
 		LogD() << "Motion correction at line: " << y << ", shift: " << shift;
 		count++;
 
-		for (int t = y; t >= 0; t--) {
+		for (int t = y - 1; t >= 0; t--) {
 			auto curr = vector<float>(image.cbegin() + t * w, image.cbegin() + (t + 1) * w);
 			auto comp = vector<float>(w, 0.0f);
 
